@@ -4,7 +4,7 @@
       "version": "2.0.1",
       "description": "Новая бета-версия с улучшениями",
       "release_date": "2024-01-15",
-      "download_url": "https://github.com/BodSeb/ioi-cheat-hunter/blob/main/IOI2.0.1.exe",
+      "download_url": "https://github.com/BodSeb/ioi-cheat-hunter/blob/main/IOI2.0.1",
       "changelog": [
         "Добавлена многопоточность",
         "Улучшен поиск игр",
