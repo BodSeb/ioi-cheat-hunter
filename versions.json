@@ -1,0 +1,28 @@
+{
+  "versions": [
+    {
+      "version": "2.0.1",
+      "description": "Новая бета-версия с улучшениями",
+      "release_date": "2024-01-15",
+      "download_url": "https://github.com/BodSeb/ioi-cheat-hunter/blob/main/IOI2.0.1",
+      "changelog": [
+        "Добавлена многопоточность",
+        "Улучшен поиск игр",
+        "Исправлены ошибки"
+      ],
+      "is_beta": true
+    },
+    {
+      "version": "2.0.0",
+      "description": "Стабильная версия",
+      "release_date": "2024-01-10",
+      "download_url": "https://github.com/yourusername/ioi-cheat-hunter/releases/download/v2.0.0/ioi_cheat_hunter.zip",
+      "changelog": [
+        "Первая стабильная версия"
+      ],
+      "is_beta": false
+    }
+  ],
+  "latest_stable": "2.0.0",
+  "latest_beta": "2.0.1"
+}
