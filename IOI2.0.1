@@ -1,0 +1,2765 @@
+import os
+import sys
+import time
+import datetime
+import platform
+import subprocess
+import json
+import psutil
+import hashlib
+import requests
+import zipfile
+import io
+import tempfile
+import shutil
+import threading
+import queue
+import concurrent.futures
+from typing import List, Dict, Any, Callable, Optional, Tuple
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+import re
+
+# -------------------- Автоустановка зависимостей --------------------
+REQUIRED_LIBS = ["psutil", "requests"]
+if platform.system() == "Windows":
+    REQUIRED_LIBS.append("windows-curses")  # curses для Windows
+
+def ensure_dependencies():
+    """Автоматически устанавливает необходимые зависимости"""
+    missing = []
+    for lib in REQUIRED_LIBS:
+        try:
+            __import__(lib.replace("-", "_"))
+        except ImportError:
+            missing.append(lib)
+    
+    if missing:
+        print("Для работы нужны дополнительные библиотеки:", ", ".join(missing))
+        choice = input("Установить их сейчас? (да/нет): ").strip().lower()
+        if choice in ("да", "y", "yes"):
+            for lib in missing:
+                try:
+                    print(f"Устанавливаю {lib}...")
+                    subprocess.check_call([sys.executable, "-m", "pip", "install", lib])
+                except Exception as e:
+                    print(f"Ошибка при установке {lib}: {e}")
+                    print("Продолжаю, но функциональность может быть ограничена.")
+        else:
+            print("Библиотеки не установлены. Некоторые функции могут не работать.")
+
+ensure_dependencies()
+
+try:
+    import curses  # на Windows работает через пакет windows-curses
+except ImportError:
+    curses = None
+
+try:
+    import winreg
+except ImportError:
+    winreg = None
+
+# -------------------- Константы и настройки --------------------
+VERSION = "2.0.0"
+COMPANY_SIGNATURE = "Signed by I.O.I Corporation©"
+QUARANTINE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Quarantine")
+if not os.path.exists(QUARANTINE_DIR):
+    os.makedirs(QUARANTINE_DIR)
+
+# URL для проверки обновлений
+VERSIONS_JSON_URL = "https://raw.githubusercontent.com/yourusername/ioi-cheat-hunter/main/versions.json"
+
+# Минимальный размер папки чтобы считалась игрой (200 МБ)
+MIN_GAME_SIZE_MB = 200
+
+# Оптимальное количество потоков для многопоточности
+OPTIMAL_THREADS = max(1, (os.cpu_count() or 4) * 2)
+print(f"📊 Оптимальное количество потоков для сканирования: {OPTIMAL_THREADS}")
+
+# База популярных игр (сокращенный список для примера)
+POPULAR_GAME_NAMES = [
+    "csgo", "counter-strike", "cs2", "valorant", "apex", "pubg", "fortnite",
+    "warface", "warframe", "battlefield", "call of duty", "rainbow six",
+    "escape from tarkov", "overwatch", "crossfire",
+    "gta5", "gta v", "grand theft auto", "rdr2",
+    "ragemp", "fivem", "altv", "majestic", "arizona", "radmir", "gta5rp",
+    "gta san andreas", "samp", "crmp", "mta",
+    "rust", "dayz", "scum", "the forest", "7 days to die",
+    "minecraft", "stalcraft", "skyrim", "witcher", "final fantasy", "genshin",
+    "roblox", "war thunder", "world of tanks", "world of warships",
+    "forza", "need for speed", "nfs", "trackmania",
+    "metro", "outlast", "dying light", "bioshock", "far cry",
+    "prototype", "doom", "fallout", "hl2", "half-life", "quake", "ark",
+]
+
+# Папки, которые ВСЕГДА игнорируются
+IGNORE_FOLDERS = [
+    "node_modules", "appdata", "temp", "cache", "local", "local storage", "logs",
+    "reportlab", "debugpy", ".cursor", "resources", "userdata", "shadercache",
+    "update", "installer", "directx", "redist", "vcredist", "commonredist",
+    "support", "profiles", "docs", "assets", "browser", "cef",
+    "social club", "rockstar games\\launcher",
+]
+
+# Глобальные переменные
+last_scan = {}
+USER_CONSENT_TO_SEND_DATA = False
+
+# -------------------- Классы для многопоточности --------------------
+@dataclass
+class ScanTask:
+    """Задача для сканирования"""
+    game: str
+    file_path: str
+    task_type: str = "file"  # file, process, registry
+    
+class ScanResult:
+    """Результат сканирования"""
+    def __init__(self, threat=None, scanned_count=0):
+        self.threat = threat
+        self.scanned_count = scanned_count
+
+# -------------------- Базы данных читов --------------------
+# База известных игр
+DB_GAMES = [
+    "Minecraft", "CS2", "CS:GO", "CS 1.6", "Standoff 2",
+    "Fortnite", "Apex Legends", "Valorant", "League of Legends", "Dota 2",
+    "PUBG", "Roblox", "Genshin Impact", "Cyberpunk 2077", "Elden Ring",
+    "Baldur's Gate 3", "The Witcher 3", "Stardew Valley", "Among Us", "Fall Guys",
+    "Overwatch", "World of Warcraft", "Diablo IV", "Helldivers 2", "Persona 5 Royal",
+    "Alan Wake 2", "Arc Raiders", "Balatro", "Blue Prince",
+    "Like A Dragon: Infinite Wealth", "Inscryption", "House Of The Dying Sun",
+    "Dragon's Dogma II", "Devotion", "DayZ", "Wreckfest", "Europa Universalis 5",
+    "Battlefield 6", "Hollow Knight: Silksong", "Final Fantasy", "Half-Life 2", "Portal 2",
+    "Outer Wilds", "Deus Ex", "Doom", "Starcraft", "Disco Elysium",
+    "Dwarf Fortress", "Crusader Kings 3"
+]
+
+# Ключевые слова для поиска читов
+CHEAT_KEYWORDS = [
+    "hack", "cheat", "trainer", "exploit", "bot", "aimbot", "wallhack", "esp", "mod", "injector",
+    "artmoney", "cosmos", "wemod", "cheatengine", "gameguardian", "ghidra", "idapro",
+    "ollydbg", "speedhack", "godmode", "noclip", "multihack", "ragehack", "legithack",
+    "triggerbot", "bunnyhop", "autofire", "norecoil", "nospread", "radarhack",
+    "skin changer", "money hack", "xp hack"
+]
+
+# Ключевые слова для лаунчеров/инжекторов
+LAUNCHER_KEYWORDS = [
+    "xloader", "extremeinjector", "sazinjector", "processhacker", "inject", "loader",
+    "dllinjector", "cheatloader", "hackloader", "modloader", "exploitloader"
+]
+
+# Паттерны читов для конкретных игр
+CHEAT_PATTERNS = {
+    "Minecraft": ["xray", "killaura", "flyhack", "optimizemod", "wurst", "impact", "aristois"],
+    "CS:GO": ["aimbot.dll", "wallhack.exe", "cheat.dll", "config_autoexec", "osiris", "gamesense", "neverlose"],
+    "CS2": ["cs2cheat", "multihack", "cs2aim", "cs2esp"],
+    "Fortnite": ["fortnitehack", "fortnitecheat", "fnaimbot", "fortniteesp", "vanguardcheat"],
+    "Apex Legends": ["apexhack", "apexcheat", "apexaimbot", "apexwallhack", "r5apex.dll"],
+    "Valorant": ["valoranthack", "valorantcheat", "valaimbot", "valesp", "vanguardbypass"],
+    "League of Legends": ["lolhack", "lolcheat", "lolscript", "lolorbwalker", "evade.dll"],
+    "Dota 2": ["dota2hack", "dota2cheat", "dotaaimbot", "dotamaphack"],
+    "PUBG": ["pubghack", "pubgcheat", "pubgaimbot", "pubgesp", "battleye bypass"],
+    "Roblox": ["robloxhack", "robloxcheat", "robloxexploit", "synapse", "krnl", "jjsploit"],
+    "Genshin Impact": ["genshinhack", "genshincheat", "genshinteleport", "genshinspeedhack"],
+    "Cyberpunk 2077": ["cyberpunkhack", "cyberpunkcheat", "cyberpunktrainer", "cybermoneyhack"],
+    "Elden Ring": ["eldenringhack", "eldenringcheat", "eldenringtrainer", "eldenbossassist"],
+    "Baldur's Gate 3": ["bg3hack", "bg3cheat", "bg3trainer", "bg3itemspawn"],
+    "The Witcher 3": ["witcher3hack", "witcher3cheat", "witcher3trainer", "witchergodmode"],
+    "Stardew Valley": ["stardewhack", "stardewcheat", "stardewtrainer", "stardewfarmbot"],
+    "Among Us": ["amongushack", "amonguscheat", "amongusimpbot", "amonguswallhack"],
+    "Fall Guys": ["fallguyshack", "fallguyscheat", "fallguysspeedhack"],
+    "Overwatch": ["overwatchhack", "overwatchcheat", "owaimbot", "owwallhack"],
+    "World of Warcraft": ["wowhack", "wowcheat", "wowbot", "wowgoldhack", "honorbuddy"],
+    "Diablo IV": ["diablo4hack", "diablo4cheat", "d4trainer", "d4itemdupe"]
+}
+
+# Исполняемые файлы игр
+GAME_EXES = {
+    "Minecraft": ["javaw.exe", "java.exe"],
+    "CS:GO": ["csgo.exe"],
+    "CS2": ["cs2.exe"],
+    "Fortnite": ["FortniteClient-Win64-Shipping.exe"],
+    "Apex Legends": ["r5apex.exe"],
+    "Valorant": ["VALORANT-Win64-Shipping.exe"],
+    "League of Legends": ["LeagueClient.exe", "League of Legends.exe"],
+    "Dota 2": ["dota2.exe"],
+    "PUBG": ["TslGame.exe"],
+    "Roblox": ["RobloxPlayerBeta.exe"],
+    "Genshin Impact": ["GenshinImpact.exe"],
+    "Cyberpunk 2077": ["Cyberpunk2077.exe"],
+    "Elden Ring": ["eldenring.exe"],
+    "Baldur's Gate 3": ["bg3.exe"],
+    "The Witcher 3": ["witcher3.exe"],
+    "Stardew Valley": ["Stardew Valley.exe"],
+    "Among Us": ["Among Us.exe"],
+    "Fall Guys": ["FallGuys_client.exe"],
+    "Overwatch": ["Overwatch.exe"],
+    "World of Warcraft": ["Wow.exe"],
+    "Diablo IV": ["Diablo IV.exe"]
+}
+
+# Античиты, которые игнорируем
+ANTICHEAT_WHITELIST = [
+    "easyanticheat", "battlEye", "vgc", "vgk", "vanguard", "beservice.exe",
+    "beclient.dll", "easyanticheat.exe", "easyanticheat.sys"
+]
+
+# Пути для исключения
+EXCLUDE_DIRS = [
+    r"C:\Windows", r"C:\Program Files", r"C:\Program Files (x86)",
+    r"C:\ProgramData", r"C:\Users\Default", r"C:\Users\Public"
+]
+
+# -------------------- Улучшенная система обновлений --------------------
+class UpdateManager:
+    """Менеджер обновлений с выбором версий"""
+    
+    @staticmethod
+    def check_for_updates(current_version: str) -> Dict[str, Any]:
+        """Проверяет доступные обновления"""
+        try:
+            response = requests.get(VERSIONS_JSON_URL, timeout=10)
+            if response.status_code == 200:
+                versions_data = response.json()
+                
+                # Получаем все доступные версии
+                all_versions = versions_data.get('versions', [])
+                
+                # Определяем, какие версии новее текущей
+                available_updates = []
+                current_version_parts = UpdateManager._parse_version(current_version)
+                
+                for version_info in all_versions:
+                    version = version_info.get('version', '')
+                    version_parts = UpdateManager._parse_version(version)
+                    
+                    # Сравниваем версии
+                    if version_parts > current_version_parts:
+                        available_updates.append(version_info)
+                
+                # Сортируем версии от новых к старым
+                available_updates.sort(
+                    key=lambda x: UpdateManager._parse_version(x.get('version', '')), 
+                    reverse=True
+                )
+                
+                return {
+                    'available': len(available_updates) > 0,
+                    'current_version': current_version,
+                    'available_updates': available_updates,
+                    'latest_stable': versions_data.get('latest_stable'),
+                    'latest_beta': versions_data.get('latest_beta')
+                }
+        except Exception as e:
+            print(f"Ошибка при проверке обновлений: {e}")
+        return {'available': False}
+    
+    @staticmethod
+    def _parse_version(version_str: str) -> tuple:
+        """Парсит версию в числовой формат для сравнения"""
+        # Убираем "бета" и подобные метки
+        if version_str:
+            version_str = version_str.lower()
+            for beta_tag in ['beta', 'b', 'alpha', 'a', 'rc', 'preview', 'test']:
+                version_str = version_str.split(beta_tag)[0].strip()
+        
+        # Парсим части версии
+        parts = []
+        if version_str:
+            for part in version_str.split('.'):
+                try:
+                    # Извлекаем числа из части
+                    numbers = re.findall(r'\d+', part)
+                    if numbers:
+                        parts.append(int(numbers[0]))
+                    else:
+                        parts.append(0)
+                except ValueError:
+                    parts.append(0)
+        
+        # Дополняем до 4 частей для корректного сравнения
+        while len(parts) < 4:
+            parts.append(0)
+        
+        return tuple(parts)
+    
+    @staticmethod
+    def download_version(version_info: Dict) -> Optional[str]:
+        """Скачивает выбранную версию"""
+        try:
+            download_url = version_info.get('download_url')
+            if not download_url:
+                return None
+            
+            print(f"Скачивание версии {version_info.get('version')}...")
+            response = requests.get(download_url, stream=True, timeout=30)
+            
+            if response.status_code == 200:
+                # Создаем временный файл для архива
+                with tempfile.NamedTemporaryFile(delete=False, suffix='.zip') as tmp_file:
+                    total_size = int(response.headers.get('content-length', 0))
+                    downloaded = 0
+                    
+                    for chunk in response.iter_content(chunk_size=8192):
+                        if chunk:
+                            tmp_file.write(chunk)
+                            downloaded += len(chunk)
+                    
+                    return tmp_file.name
+        except Exception as e:
+            print(f"Ошибка при скачивании обновления: {e}")
+        return None
+    
+    @staticmethod
+    def apply_update(zip_path: str, version_info: Dict) -> bool:
+        """Устанавливает обновление"""
+        try:
+            # Определяем директорию программы
+            current_dir = os.path.dirname(os.path.abspath(__file__))
+            
+            # Создаем бэкап с информацией о версии
+            backup_version = VERSION.replace('.', '_').replace(' ', '_')
+            backup_dir = os.path.join(
+                current_dir, 
+                f"backup_{backup_version}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            )
+            
+            # Создаем бэкап текущей версии
+            os.makedirs(backup_dir, exist_ok=True)
+            
+            # Копируем основные файлы
+            backup_files = []
+            for item in os.listdir(current_dir):
+                # Игнорируем некоторые папки и файлы
+                if item in ['Quarantine', '__pycache__', '.git', 'backup_']:
+                    continue
+                
+                src = os.path.join(current_dir, item)
+                dst = os.path.join(backup_dir, item)
+                
+                if os.path.isfile(src) and item.endswith(('.py', '.json', '.txt', '.md')):
+                    shutil.copy2(src, dst)
+                    backup_files.append(item)
+                elif os.path.isdir(src) and item not in ['Quarantine']:
+                    shutil.copytree(src, dst, dirs_exist_ok=True)
+                    backup_files.append(f"{item}/")
+            
+            # Сохраняем информацию о бэкапе
+            backup_info = {
+                'backup_date': datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                'original_version': VERSION,
+                'new_version': version_info.get('version'),
+                'backup_files': backup_files
+            }
+            
+            with open(os.path.join(backup_dir, 'backup_info.json'), 'w', encoding='utf-8') as f:
+                json.dump(backup_info, f, ensure_ascii=False, indent=2)
+            
+            print(f"Создан бэкап текущей версии в: {backup_dir}")
+            
+            # Распаковываем обновление
+            with zipfile.ZipFile(zip_path, 'r') as zip_ref:
+                # Получаем список файлов для обновления
+                file_list = zip_ref.namelist()
+                
+                # Извлекаем файлы
+                for file in file_list:
+                    # Пропускаем ненужные папки
+                    if any(skip in file for skip in ['__pycache__', '.git/', '.github/']):
+                        continue
+                    
+                    zip_ref.extract(file, current_dir)
+                    print(f"Обновлен: {file}")
+            
+            # Удаляем временный файл
+            os.remove(zip_path)
+            
+            # Сохраняем информацию об обновлении
+            update_info = {
+                'update_date': datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                'previous_version': VERSION,
+                'new_version': version_info.get('version'),
+                'changelog': version_info.get('changelog', [])
+            }
+            
+            with open(os.path.join(current_dir, 'update_info.json'), 'w', encoding='utf-8') as f:
+                json.dump(update_info, f, ensure_ascii=False, indent=2)
+            
+            return True
+            
+        except Exception as e:
+            print(f"Ошибка при установке обновления: {e}")
+            
+            # Восстановление из бэкапа в случае ошибки
+            if 'backup_dir' in locals() and os.path.exists(backup_dir):
+                print("Пытаюсь восстановить из бэкапа...")
+                try:
+                    for item in os.listdir(backup_dir):
+                        if item == 'backup_info.json':
+                            continue
+                            
+                        src = os.path.join(backup_dir, item)
+                        dst = os.path.join(current_dir, item)
+                        
+                        if os.path.isfile(src):
+                            shutil.copy2(src, dst)
+                        elif os.path.isdir(src):
+                            shutil.copytree(src, dst, dirs_exist_ok=True)
+                    
+                    print("Восстановление из бэкапа завершено!")
+                except Exception as restore_error:
+                    print(f"Ошибка при восстановлении из бэкапа: {restore_error}")
+            
+            return False
+
+# -------------------- Прогресс-бар в консоли --------------------
+class ProgressBar:
+    """Класс для отображения прогресс-бара в консоли"""
+    def __init__(self, total=100, width=50, title="Прогресс"):
+        self.total = total
+        self.width = width
+        self.title = title
+        self.current = 0
+        self.start_time = time.time()
+        self.last_update_time = time.time()
+        self.message = ""
+    
+    def update(self, value, message=""):
+        """Обновить прогресс-бар"""
+        self.current = min(value, self.total)
+        self.message = message
+        self._display()
+    
+    def increment(self, amount=1, message=""):
+        """Увеличить прогресс на указанное количество"""
+        self.current = min(self.current + amount, self.total)
+        self.message = message
+        self._display()
+    
+    def _display(self):
+        """Отобразить прогресс-бар"""
+        # Ограничиваем частоту обновлений до 10 раз в секунду
+        current_time = time.time()
+        if current_time - self.last_update_time < 0.1 and self.current < self.total:
+            return
+        self.last_update_time = current_time
+        
+        # Очищаем строку
+        sys.stdout.write('\r')
+        
+        # Рассчитываем проценты
+        percent = self.current * 100.0 / self.total if self.total > 0 else 100
+        
+        # Рассчитываем заполненную часть
+        filled = int(self.width * self.current / self.total) if self.total > 0 else self.width
+        
+        # Создаем строку прогресса
+        bar = '█' * filled + '░' * (self.width - filled)
+        
+        # Рассчитываем оставшееся время
+        elapsed = time.time() - self.start_time
+        if self.current > 0:
+            eta = (elapsed / self.current) * (self.total - self.current)
+            eta_str = f" Осталось: {self._format_time(eta)}"
+        else:
+            eta_str = ""
+        
+        # Формируем строку
+        progress_str = f"{self.title}: [{bar}] {percent:.1f}% {eta_str}"
+        if self.message:
+            progress_str += f" | {self.message}"
+        
+        # Выводим
+        sys.stdout.write(progress_str)
+        sys.stdout.flush()
+    
+    def _format_time(self, seconds):
+        """Форматировать время в ЧЧ:ММ:СС"""
+        if seconds < 60:
+            return f"{int(seconds)}с"
+        elif seconds < 3600:
+            minutes = int(seconds // 60)
+            secs = int(seconds % 60)
+            return f"{minutes}м {secs}с"
+        else:
+            hours = int(seconds // 3600)
+            minutes = int((seconds % 3600) // 60)
+            return f"{hours}ч {minutes}м"
+    
+    def finish(self, message=""):
+        """Завершить прогресс-бар"""
+        self.update(self.total, message)
+        sys.stdout.write('\n')
+        sys.stdout.flush()
+
+# -------------------- Улучшенный прогресс-бар --------------------
+class EnhancedProgressBar(ProgressBar):
+    """Улучшенный прогресс-бар с поддержкой многопоточности"""
+    
+    def __init__(self, total=100, width=50, title="Прогресс"):
+        super().__init__(total, width, title)
+        self.lock = threading.Lock()
+        self.speed_history = []
+        self.start_items = 0
+        self.current_items = 0
+        self.total_items = 0
+    
+    def update_items(self, current: int, total: int, message: str = ""):
+        """Обновляет прогресс по количеству элементов"""
+        with self.lock:
+            self.current_items = current
+            self.total_items = total
+            
+            if total > 0:
+                percentage = (current / total) * 100
+                
+                # Рассчитываем скорость
+                current_time = time.time()
+                elapsed = current_time - self.start_time
+                
+                if elapsed > 0:
+                    speed = current / elapsed
+                    self.speed_history.append(speed)
+                    
+                    # Оставляем последние 10 значений
+                    if len(self.speed_history) > 10:
+                        self.speed_history.pop(0)
+                    
+                    avg_speed = sum(self.speed_history) / len(self.speed_history)
+                    
+                    if message:
+                        message = f"{message} | {avg_speed:.1f} файл/сек"
+                    else:
+                        message = f"{avg_speed:.1f} файл/сек"
+                    
+                    # Рассчитываем оставшееся время
+                    if current > 0:
+                        eta = (elapsed / current) * (total - current)
+                        eta_str = f" Осталось: {self._format_time(eta)}"
+                        message = f"{eta_str} | {message}"
+                
+                super().update(percentage, message)
+    
+    def start_scan(self, total_items: int):
+        """Начинает сканирование"""
+        self.start_time = time.time()
+        self.total_items = total_items
+        self.current_items = 0
+        self.speed_history = []
+        self._display()
+
+# -------------------- Вспомогательные функции --------------------
+def is_anticheat(path_or_name: str) -> bool:
+    """Проверяет, является ли файл античитом"""
+    low = (path_or_name or "").lower()
+    return any(ac in low for ac in ANTICHEAT_WHITELIST)
+
+def safe_walk(path):
+    """Безопасный обход директорий с исключением системных папок"""
+    try:
+        for root, dirs, files in os.walk(path):
+            if any(root.startswith(ex) for ex in EXCLUDE_DIRS):
+                continue
+            yield root, dirs, files
+    except Exception:
+        return
+
+def folder_has_exe(path):
+    """Проверяет, содержит ли папка .exe файлы"""
+    try:
+        for f in os.listdir(path):
+            if f.lower().endswith(".exe"):
+                return True
+    except:
+        pass
+    return False
+
+def folder_size_mb(path):
+    """Вычисляет размер папки в мегабайтах"""
+    total = 0
+    for root, dirs, files in os.walk(path):
+        for f in files:
+            fp = os.path.join(root, f)
+            try:
+                total += os.path.getsize(fp)
+            except:
+                pass
+    return total / (1024 * 1024)
+
+def is_game_folder(path):
+    """Проверяет, является ли папка игровой"""
+    lower = path.lower()
+    
+    # Игнорируем мусор
+    for bad in IGNORE_FOLDERS:
+        if bad in lower:
+            return False
+    
+    # Должен быть .exe
+    if not folder_has_exe(path):
+        return False
+    
+    # Размер > 200 MB
+    if folder_size_mb(path) < MIN_GAME_SIZE_MB:
+        return False
+    
+    # Название совпадает с известной игрой
+    if any(name in lower for name in POPULAR_GAME_NAMES):
+        return True
+    
+    # fallback — стандартные игровые подпапки
+    for sub in ["bin", "win64", "win32", "game", "content", "games"]:
+        if os.path.exists(os.path.join(path, sub)):
+            return True
+    
+    return False
+
+# -------------------- Многопоточный поиск игр --------------------
+def scan_all_games_multithreaded() -> List[str]:
+    """Многопоточный поиск игровых папок"""
+    disks = ["C:/", "D:/", "E:/", "F:/", "G:/", "H:/"]
+    found = set()
+    
+    def scan_disk(disk: str) -> List[str]:
+        """Сканирует один диск"""
+        disk_games = []
+        if not os.path.exists(disk):
+            return disk_games
+        
+        print(f"🔍 Сканирую диск {disk}...")
+        
+        # Используем os.scandir для большей производительности
+        try:
+            with os.scandir(disk) as entries:
+                for entry in entries:
+                    if entry.is_dir():
+                        try:
+                            dir_path = entry.path
+                            
+                            # Быстрая проверка на игнорируемые папки
+                            dir_lower = dir_path.lower()
+                            if any(bad in dir_lower for bad in IGNORE_FOLDERS):
+                                continue
+                            
+                            # Проверяем, является ли папка игрой
+                            if is_game_folder(dir_path):
+                                # Проверяем, не является ли подпапкой уже найденной игры
+                                skip = False
+                                for found_game in list(disk_games):
+                                    if dir_path.startswith(found_game + os.sep):
+                                        skip = True
+                                        break
+                                    elif found_game.startswith(dir_path + os.sep):
+                                        disk_games.remove(found_game)
+                                
+                                if not skip:
+                                    disk_games.append(dir_path)
+                                    print(f"  🎮 Найдена игра: {os.path.basename(dir_path)}")
+                        except (PermissionError, OSError):
+                            continue
+        except PermissionError:
+            print(f"  ⚠️ Нет доступа к диску {disk}")
+        
+        return disk_games
+    
+    # Многопоточное сканирование дисков
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(disks), 4)) as executor:
+        future_to_disk = {executor.submit(scan_disk, disk): disk for disk in disks}
+        
+        for future in concurrent.futures.as_completed(future_to_disk):
+            try:
+                disk_games = future.result()
+                for game_path in disk_games:
+                    found.add(game_path)
+            except Exception as e:
+                disk = future_to_disk[future]
+                print(f"Ошибка при сканировании диска {disk}: {e}")
+    
+    return sorted(found, key=str.lower)
+
+# -------------------- Управление хешами читов --------------------
+CHEAT_HASHES_FILE = "cheat_hashes.json"
+CHEAT_HASHES: Dict[str, List[str]] = {"sha256": [], "md5": []}
+
+def load_cheat_hashes():
+    """Загружает базу хешей читов"""
+    global CHEAT_HASHES
+    try:
+        if os.path.exists(CHEAT_HASHES_FILE):
+            with open(CHEAT_HASHES_FILE, 'r', encoding='utf-8') as f:
+                CHEAT_HASHES = json.load(f)
+    except Exception as e:
+        print(f"Ошибка загрузки хешей читов: {e}")
+    
+    # Ensure default structure if file is empty or corrupt
+    CHEAT_HASHES.setdefault("sha256", [])
+    CHEAT_HASHES.setdefault("md5", [])
+
+def calculate_file_hash(filepath, hash_algorithm='sha256'):
+    """Вычисляет хеш файла"""
+    hasher = hashlib.sha256() if hash_algorithm == 'sha256' else hashlib.md5()
+    with open(filepath, 'rb') as f:
+        while True:
+            chunk = f.read(8192)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+load_cheat_hashes()  # Load hashes on startup
+
+# -------------------- Управление игнорируемыми элементами --------------------
+IGNORED_ITEMS_FILE = "ignored_items.json"
+IGNORED_ITEMS: List[Dict] = []  # Global list to store ignored items
+
+def load_ignored_items():
+    """Загружает список игнорируемых элементов"""
+    global IGNORED_ITEMS
+    try:
+        if os.path.exists(IGNORED_ITEMS_FILE):
+            with open(IGNORED_ITEMS_FILE, 'r', encoding='utf-8') as f:
+                IGNORED_ITEMS = json.load(f)
+    except Exception as e:
+        print(f"Ошибка загрузки игнорируемых элементов: {e}")
+    
+    # Ensure it's always a list, even if loading fails
+    IGNORED_ITEMS = [item for item in IGNORED_ITEMS if isinstance(item, dict) and 'path' in item and 'type' in item]
+
+def save_ignored_items():
+    """Сохраняет список игнорируемых элементов"""
+    global IGNORED_ITEMS
+    try:
+        with open(IGNORED_ITEMS_FILE, 'w', encoding='utf-8') as f:
+            json.dump(IGNORED_ITEMS, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"Ошибка сохранения игнорируемых элементов: {e}")
+
+def is_ignored_item(path: str, item_type: str) -> bool:
+    """Проверяет, игнорируется ли элемент"""
+    global IGNORED_ITEMS
+    for item in IGNORED_ITEMS:
+        if item.get('path') == path and item.get('type') == item_type:
+            return True
+    return False
+
+load_ignored_items()  # Load ignored items on startup
+
+# -------------------- Управление карантином --------------------
+QUARANTINED_ITEMS_FILE = os.path.join(QUARANTINE_DIR, "quarantined_items.json")
+QUARANTINED_ITEMS: List[Dict] = []
+
+def load_quarantined_items():
+    """Загружает список элементов в карантине"""
+    global QUARANTINED_ITEMS
+    try:
+        if os.path.exists(QUARANTINED_ITEMS_FILE):
+            with open(QUARANTINED_ITEMS_FILE, 'r', encoding='utf-8') as f:
+                QUARANTINED_ITEMS = json.load(f)
+    except Exception as e:
+        print(f"Ошибка загрузки карантинных элементов: {e}")
+    
+    # Ensure it's always a list, even if loading fails
+    QUARANTINED_ITEMS = [item for item in QUARANTINED_ITEMS if isinstance(item, dict) and 'original_path' in item]
+
+def save_quarantined_items():
+    """Сохраняет список элементов в карантине"""
+    global QUARANTINED_ITEMS
+    try:
+        with open(QUARANTINED_ITEMS_FILE, 'w', encoding='utf-8') as f:
+            json.dump(QUARANTINED_ITEMS, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"Ошибка сохранения карантинных элементов: {e}")
+
+def quarantine_threat(threat: Dict) -> bool:
+    """Перемещает угрозу в карантин"""
+    global QUARANTINED_ITEMS
+    if threat.get('type') != 'file':
+        print(f"Только файловые угрозы могут быть помещены в карантин. Тип угрозы: {threat.get('type')}")
+        return False
+    
+    original_path = threat.get('path')
+    if not original_path or not os.path.exists(original_path):
+        print(f"Файл угрозы не найден для карантина: {original_path}")
+        return False
+    
+    file_name = os.path.basename(original_path)
+    timestamp = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+    quarantined_name = f"{file_name}.quarantined_{timestamp}"
+    quarantined_path = os.path.join(QUARANTINE_DIR, quarantined_name)
+    
+    try:
+        os.rename(original_path, quarantined_path)
+        quarantined_item = {
+            'original_path': original_path,
+            'quarantined_path': quarantined_path,
+            'threat_details': threat,
+            'quarantine_date': datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        }
+        QUARANTINED_ITEMS.append(quarantined_item)
+        save_quarantined_items()
+        print(f"Файл '{file_name}' успешно перемещен в карантин: {quarantined_path}")
+        return True
+    except Exception as e:
+        print(f"Ошибка при перемещении файла в карантин: {e}")
+        return False
+
+def restore_quarantined_item(item_index: int) -> bool:
+    """Восстанавливает элемент из карантина"""
+    global QUARANTINED_ITEMS
+    if not (0 <= item_index < len(QUARANTINED_ITEMS)):
+        print("Неверный номер элемента карантина.")
+        return False
+    
+    item_to_restore = QUARANTINED_ITEMS[item_index]
+    original_path = item_to_restore['original_path']
+    quarantined_path = item_to_restore['quarantined_path']
+    
+    if not os.path.exists(quarantined_path):
+        print(f"Файл в карантине не найден: {quarantined_path}")
+        return False  # Not restored if file is missing
+    
+    try:
+        # Check if original path is free
+        if os.path.exists(original_path):
+            print(f"ВНИМАНИЕ: Целевой путь для восстановления уже занят: {original_path}")
+            confirm = input("Перезаписать существующий файл? (да/нет): ").strip().lower()
+            if confirm not in ('да', 'y', 'yes'):
+                print("Восстановление отменено.")
+                return False
+            os.remove(original_path)  # Remove existing file to replace it
+        
+        os.rename(quarantined_path, original_path)
+        QUARANTINED_ITEMS.pop(item_index)
+        save_quarantined_items()
+        print(f"Файл '{os.path.basename(original_path)}' успешно восстановлен.")
+        return True
+    except Exception as e:
+        print(f"Ошибка при восстановлении файла: {e}")
+        return False
+
+def delete_quarantined_item_permanently(item_index: int) -> bool:
+    """Удаляет элемент из карантина навсегда"""
+    global QUARANTINED_ITEMS
+    if not (0 <= item_index < len(QUARANTINED_ITEMS)):
+        print("Неверный номер элемента карантина.")
+        return False
+    
+    item_to_delete = QUARANTINED_ITEMS[item_index]
+    quarantined_path = item_to_delete['quarantined_path']
+    
+    if not os.path.exists(quarantined_path):
+        print(f"Файл в карантине не найден: {quarantined_path}")
+        QUARANTINED_ITEMS.pop(item_index)  # Remove from list if file is already gone
+        save_quarantined_items()
+        return True  # Consider it deleted from quarantine list
+    
+    confirm = input(f"Вы уверены, что хотите НАВСЕГДА удалить файл '{os.path.basename(quarantined_path)}'? (да/нет): ").strip().lower()
+    if confirm not in ('да', 'y', 'yes'):
+        print("Удаление отменено.")
+        return False
+    
+    try:
+        os.remove(quarantined_path)
+        QUARANTINED_ITEMS.pop(item_index)
+        save_quarantined_items()
+        print(f"Файл '{os.path.basename(quarantined_path)}' успешно удален навсегда.")
+        return True
+    except Exception as e:
+        print(f"Ошибка при удалении файла: {e}")
+        return False
+
+# -------------------- Многопоточный сканер файлов --------------------
+class MultiThreadedFileScanner:
+    """Многопоточный сканер файлов"""
+    
+    def __init__(self, max_workers: int = OPTIMAL_THREADS):
+        self.max_workers = max_workers
+        self.results_queue = queue.Queue()
+        self.scanned_count = 0
+        self.threats_found = 0
+        self.progress_callback = None
+        
+    def set_progress_callback(self, callback: Callable[[int, str], None]):
+        """Устанавливает callback для прогресса"""
+        self.progress_callback = callback
+    
+    def _scan_file_task(self, task: ScanTask) -> ScanResult:
+        """Задача сканирования одного файла"""
+        try:
+            file_path = task.file_path
+            game = task.game
+            
+            # Проверяем, игнорируется ли файл
+            if is_ignored_item(file_path, 'file'):
+                return ScanResult(scanned_count=1)
+            
+            # Получаем информацию о файле
+            file_size = None
+            last_modified_time = None
+            file_hash = None
+            
+            try:
+                file_stats = os.stat(file_path)
+                file_size = file_stats.st_size
+                last_modified_time = datetime.datetime.fromtimestamp(
+                    file_stats.st_mtime
+                ).strftime('%Y-%m-%d %H:%M:%S')
+                
+                # Вычисляем хеш только для подозрительных файлов
+                file_name_lower = os.path.basename(file_path).lower()
+                if any(pattern in file_name_lower for pattern in CHEAT_KEYWORDS + LAUNCHER_KEYWORDS):
+                    file_hash = calculate_file_hash(file_path)
+            except OSError:
+                return ScanResult(scanned_count=1)
+            
+            # Проверяем по базе хешей
+            if file_hash and (file_hash in CHEAT_HASHES.get("sha256", []) or 
+                            file_hash in CHEAT_HASHES.get("md5", [])):
+                
+                threat = {
+                    "file": os.path.basename(file_path),
+                    "path": file_path,
+                    "origin": "File system (Known Cheat Hash)",
+                    "risk": 10,
+                    "description": f"Известный чит (по хешу): {os.path.basename(file_path)} для {game}",
+                    "reason": ["Совпадение с базой хешей известных читов"],
+                    "recommendation": ["Немедленно удалить", "Переместить в карантин"],
+                    "size": file_size,
+                    "last_modified": last_modified_time,
+                    "hash": file_hash,
+                    "type": "file",
+                    "game": game
+                }
+                return ScanResult(threat=threat, scanned_count=1)
+            
+            # Проверяем по ключевым словам
+            lower_file = os.path.basename(file_path).lower()
+            if is_anticheat(lower_file) or is_anticheat(file_path):
+                return ScanResult(scanned_count=1)
+            
+            patterns = CHEAT_PATTERNS.get(game, []) + CHEAT_KEYWORDS + LAUNCHER_KEYWORDS
+            for pattern in patterns:
+                if pattern in lower_file:
+                    origin = "File system"
+                    risk = 3 + len([p for p in patterns if p in lower_file])
+                    
+                    if any(kw in lower_file for kw in LAUNCHER_KEYWORDS):
+                        origin += " (Launcher detected)"
+                        risk += 2
+                    
+                    if any(x in file_path.lower() for x in ["download", "temp", r"appdata\\local\\temp"]):
+                        origin += " (Possibly from internet)"
+                        risk += 2
+                    
+                    risk = min(risk, 10)
+                    
+                    # Вычисляем хеш для подозрительного файла
+                    if not file_hash:
+                        file_hash = calculate_file_hash(file_path)
+                    
+                    threat = {
+                        "file": os.path.basename(file_path),
+                        "path": file_path,
+                        "origin": origin,
+                        "risk": risk,
+                        "description": f"Подозрительный файл {os.path.basename(file_path)} для {game}",
+                        "reason": [f"Содержит '{pattern}'", "Связан с игрой"],
+                        "recommendation": ["Проверить источник", "Удалить если не уверены", 
+                                         "Игнорировать если легитимный"],
+                        "size": file_size,
+                        "last_modified": last_modified_time,
+                        "hash": file_hash,
+                        "type": "file",
+                        "game": game
+                    }
+                    return ScanResult(threat=threat, scanned_count=1)
+            
+            return ScanResult(scanned_count=1)
+            
+        except Exception as e:
+            # В случае ошибки просто считаем файл обработанным
+            return ScanResult(scanned_count=1)
+    
+    def scan_files(self, file_tasks: List[ScanTask]) -> Dict[str, List[Dict]]:
+        """Многопоточное сканирование файлов"""
+        results: Dict[str, List[Dict]] = {}
+        total_tasks = len(file_tasks)
+        
+        if total_tasks == 0:
+            return results
+        
+        print(f"🔍 Начинаю многопоточное сканирование {total_tasks} файлов...")
+        start_time = time.time()
+        
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+            # Отправляем задачи на выполнение
+            future_to_task = {
+                executor.submit(self._scan_file_task, task): task 
+                for task in file_tasks
+            }
+            
+            completed = 0
+            for future in concurrent.futures.as_completed(future_to_task):
+                try:
+                    scan_result = future.result()
+                    self.scanned_count += scan_result.scanned_count
+                    
+                    if scan_result.threat:
+                        task = future_to_task[future]
+                        results.setdefault(task.game, []).append(scan_result.threat)
+                        self.threats_found += 1
+                    
+                    completed += 1
+                    
+                    # Обновляем прогресс каждые 100 файлов или 1%
+                    if completed % 100 == 0 or completed == total_tasks:
+                        if self.progress_callback:
+                            percentage = int((completed / total_tasks) * 100)
+                            speed = completed / max(1, time.time() - start_time)
+                            self.progress_callback(
+                                percentage, 
+                                f"Файлов: {completed}/{total_tasks} ({speed:.1f}/сек)"
+                            )
+                        
+                        if completed % 1000 == 0:
+                            print(f"  Обработано: {completed}/{total_tasks} файлов")
+                
+                except Exception as e:
+                    print(f"Ошибка при сканировании файла: {e}")
+        
+        scan_time = time.time() - start_time
+        print(f"✅ Сканирование завершено за {scan_time:.1f} секунд")
+        print(f"   Обработано файлов: {self.scanned_count}")
+        print(f"   Найдено угроз: {self.threats_found}")
+        print(f"   Средняя скорость: {self.scanned_count/scan_time:.1f} файлов/сек")
+        
+        return results
+
+# -------------------- Функции сканирования --------------------
+def detect_installed_games() -> List[str]:
+    """Определяет установленные игры"""
+    detected_games = set()
+    
+    # Используем многопоточный поиск игр
+    found_game_paths = scan_all_games_multithreaded()
+    
+    # Сопоставляем найденные пути с известными играми
+    for game_path in found_game_paths:
+        path_lower = game_path.lower()
+        # Сначала проверяем по популярным именам
+        for game_name in DB_GAMES:
+            if game_name.lower() in path_lower:
+                detected_games.add(game_name)
+                break
+    
+    # Дополнительная проверка по процессам
+    for proc in psutil.process_iter(['name', 'exe']):
+        try:
+            proc_name = (proc.info.get('name') or "").lower()
+            for game, exes in GAME_EXES.items():
+                if any(exe_name.lower() in proc_name for exe_name in exes):
+                    detected_games.add(game)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    
+    if not detected_games:
+        detected_games = set(DB_GAMES)  # Fallback to all known games
+    
+    return sorted(list(detected_games))
+
+def scan_filesystem_with_progress(selected_games: List[str], progress_bar: ProgressBar, scan_type: str = "full") -> (Dict[str, List[Dict]], int, int):
+    """Сканирование файловой системы с отображением прогресса"""
+    results: Dict[str, List[Dict]] = {}
+    total_files_scanned = 0
+    threats_found = 0
+    
+    # Используем найденные пути игр для сканирования
+    game_paths = scan_all_games_multithreaded()
+    
+    if scan_type == "quick":
+        # Для быстрого сканирования, используем более ограниченный набор путей
+        quick_scan_paths = []
+        # Добавляем пути найденных игр
+        quick_scan_paths.extend(game_paths)
+        # Добавляем важные папки пользователя, где часто прячутся читы
+        appdata_local = os.path.join(os.environ.get('APPDATA', ''), '..', 'Local')
+        if os.path.exists(appdata_local): 
+            quick_scan_paths.append(appdata_local)
+        program_data = os.environ.get('PROGRAMDATA', '')
+        if os.path.exists(program_data): 
+            quick_scan_paths.append(program_data)
+        valid_paths = [p for p in quick_scan_paths if os.path.exists(p)]
+    else:  # Full scan
+        valid_paths = game_paths
+
+    all_files_to_scan = []
+    for game in selected_games:
+        for base in valid_paths:
+            for root, dirs, files in safe_walk(base):
+                for file in files:
+                    full_path = os.path.join(root, file)
+                    all_files_to_scan.append((game, full_path))
+   
+    total_files_count = len(all_files_to_scan)
+    
+    if total_files_count == 0:
+        progress_bar.update(100, "Нет файлов для сканирования")
+        return results, total_files_scanned, threats_found
+    
+    files_processed = 0
+    for game, full_path in all_files_to_scan:
+        files_processed += 1
+        total_files_scanned += 1
+       
+        # Обновляем прогресс каждые 100 файлов или 5%
+        if files_processed % 100 == 0 or files_processed == total_files_count:
+            percentage = int((files_processed / total_files_count) * 100)
+            current_file = os.path.basename(full_path)[:30] + "..." if len(os.path.basename(full_path)) > 30 else os.path.basename(full_path)
+            progress_bar.update(percentage, f"Файл: {current_file} ({files_processed}/{total_files_count})")
+        
+        lower_file = os.path.basename(full_path).lower()
+        if is_anticheat(lower_file) or is_anticheat(full_path):
+            continue
+       
+        if is_ignored_item(full_path, 'file'):
+            continue
+        
+        file_size = None
+        last_modified_time = None
+        file_hash = None
+        
+        try:
+            file_stats = os.stat(full_path)
+            file_size = file_stats.st_size
+            last_modified_time = datetime.datetime.fromtimestamp(file_stats.st_mtime).strftime('%Y-%m-%d %H:%M:%S')
+            file_hash = calculate_file_hash(full_path)
+        except OSError:
+            pass  # File might be inaccessible, hash and size will be None
+        
+        # Check against known cheat hashes
+        if file_hash and (file_hash in CHEAT_HASHES.get("sha256", []) or file_hash in CHEAT_HASHES.get("md5", [])):
+            origin = "File system (Known Cheat Hash)"
+            risk = 10  # High risk for known cheat
+            results.setdefault(game, []).append({
+                "file": os.path.basename(full_path),
+                "path": full_path,
+                "origin": origin,
+                "risk": risk,
+                "description": f"Известный чит (по хешу): {os.path.basename(full_path)} для {game}",
+                "reason": ["Совпадение с базой хешей известных читов"],
+                "recommendation": ["Немедленно удалить", "Переместить в карантин"],
+                "size": file_size,
+                "last_modified": last_modified_time,
+                "hash": file_hash,
+                "type": "file"
+            })
+            threats_found += 1
+            continue  # Move to next file if already detected by hash
+        
+        patterns = CHEAT_PATTERNS.get(game, []) + CHEAT_KEYWORDS + LAUNCHER_KEYWORDS
+        for pattern in patterns:
+            if pattern in lower_file:
+                origin = "File system"
+                risk = 3 + len([p for p in patterns if p in lower_file])
+                
+                if any(kw in lower_file for kw in LAUNCHER_KEYWORDS):
+                    origin += " (Launcher detected)"
+                    risk += 2
+                
+                if any(x in full_path.lower() for x in ["download", "temp", r"appdata\\local\\temp"]):
+                    origin += " (Possibly from internet)"
+                    risk += 2
+                
+                risk = min(risk, 10)
+               
+                results.setdefault(game, []).append({
+                    "file": os.path.basename(full_path),
+                    "path": full_path,
+                    "origin": origin,
+                    "risk": risk,
+                    "description": f"Подозрительный файл {os.path.basename(full_path)} для {game}",
+                    "reason": [f"Содержит '{pattern}'", "Связан с игрой"],
+                    "recommendation": ["Проверить источник", "Удалить если не уверены", "Игнорировать если легитимный"],
+                    "size": file_size,
+                    "last_modified": last_modified_time,
+                    "hash": file_hash,  # Include hash in general file threats as well
+                    "type": "file"
+                })
+                threats_found += 1
+                break  # Move to next file once a pattern is found
+    
+    progress_bar.update(100, f"Сканирование завершено: {threats_found} угроз найдено")
+    return results, total_files_scanned, threats_found
+
+def scan_ram_and_modules_with_progress(selected_games: List[str], results: Dict[str, List[Dict]], threats_found: int, progress_bar: ProgressBar, scan_type: str = "full") -> int:
+    """Сканирование оперативной памяти и модулей"""
+    SYSTEM_PROCESSES = {"csrss.exe", "smss.exe", "lsass.exe", "wininit.exe", "winlogon.exe", "services.exe"}
+    all_processes = list(psutil.process_iter(['pid', 'name', 'exe', 'create_time', 'cpu_percent', 'memory_percent', 'memory_maps']))
+    total_processes = len(all_processes)
+    
+    if total_processes == 0:
+        return threats_found
+    
+    processes_processed = 0
+    for proc in all_processes:
+        processes_processed += 1
+        
+        # Обновляем прогресс каждые 10 процессов или 10%
+        if processes_processed % 10 == 0 or processes_processed == total_processes:
+            percentage = int((processes_processed / total_processes) * 100)
+            progress_bar.update(percentage, f"Процесс: {proc.info.get('name', 'N/A')} ({processes_processed}/{total_processes})")
+        
+        try:
+            name = (proc.info.get('name') or "").lower()
+            exe = proc.info.get('exe') or ""
+            
+            if name in SYSTEM_PROCESSES or is_anticheat(name) or is_anticheat(exe):
+                continue
+            
+            game = None
+            for g, exes in GAME_EXES.items():
+                if any(exe_name.lower() in name for exe_name in exes) or \
+                   (exe and any(g.lower() in exe.lower() for g in DB_GAMES)):
+                    game = g
+                    break
+           
+            if scan_type == "quick" and not game:  # В быстром режиме пропускаем процессы, не связанные с играми
+                continue
+            
+            if not game or game not in selected_games:
+                continue
+            
+            # Suspicious process name
+            if any(kw in name for kw in CHEAT_KEYWORDS + LAUNCHER_KEYWORDS):
+                threat_path = exe or "N/A"
+                if not is_ignored_item(threat_path, 'process'):
+                    origin = f"Running process {proc.info.get('name')} (PID: {proc.pid})"
+                    risk = 7
+                    
+                    if any(kw in name for kw in LAUNCHER_KEYWORDS):
+                        origin += " (Launcher)"
+                        risk += 2
+                    
+                    risk = min(risk, 10)
+                   
+                    process_create_time = "N/A"
+                    process_cpu_percent = "N/A"
+                    process_memory_percent = "N/A"
+                    
+                    try:
+                        process_create_time = datetime.datetime.fromtimestamp(proc.info['create_time']).strftime("%Y-%m-%d %H:%M:%S")
+                        process_cpu_percent = f"{proc.cpu_percent(interval=0.1):.1f}%"
+                        process_memory_percent = f"{proc.memory_percent():.1f}%"
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        pass
+                    
+                    results.setdefault(game, []).append({
+                        "file": proc.info.get('name'),
+                        "path": threat_path,
+                        "origin": origin,
+                        "risk": risk,
+                        "description": f"Подозрительный процесс {proc.info.get('name')} для {game}",
+                        "reason": ["Запущен в памяти", "Подозрительное имя"],
+                        "recommendation": ["Завершить процесс", "Проверить источник"],
+                        "pid": proc.pid,
+                        "create_time": process_create_time,
+                        "cpu_percent": process_cpu_percent,
+                        "memory_percent": process_memory_percent,
+                        "type": "process"
+                    })
+                    threats_found += 1
+            
+            # DLLs (не лезем в системные exe; фильтруем античиты)
+            modules = proc.info.get('memory_maps', [])
+            for m in modules:
+                lower_path = (m.path or "").lower()
+                if not lower_path or is_anticheat(lower_path):
+                    continue
+                
+                if is_ignored_item(m.path, 'dll'):
+                    continue
+                
+                for pattern in CHEAT_KEYWORDS + LAUNCHER_KEYWORDS:
+                    if pattern in lower_path and lower_path.endswith('.dll'):
+                        origin = f"Loaded DLL in process {proc.info.get('name')} (PID: {proc.pid})"
+                        risk = 6 + len([p for p in LAUNCHER_KEYWORDS if p in lower_path])
+                        
+                        if any(kw in lower_path for kw in LAUNCHER_KEYWORDS):
+                            origin += " (From launcher)"
+                            risk += 2
+                        
+                        # Простая эвристика подписи
+                        if "ioi" not in lower_path:
+                            origin += " (No valid signature)"
+                            risk += 1
+                        
+                        risk = min(risk, 10)
+                       
+                        file_size = None
+                        file_modified = None
+                        file_hash = None
+                        
+                        if os.path.exists(m.path):
+                            try:
+                                stats = os.stat(m.path)
+                                file_size = stats.st_size
+                                file_modified = datetime.datetime.fromtimestamp(stats.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+                                file_hash = calculate_file_hash(m.path)
+                            except OSError:
+                                pass
+                        
+                        results.setdefault(game, []).append({
+                            "file": os.path.basename(m.path),
+                            "path": m.path,
+                            "origin": origin,
+                            "risk": risk,
+                            "description": f"Подозрительный DLL {os.path.basename(m.path)} в памяти для {game}",
+                            "reason": [f"Содержит ключ '{pattern}'", "Загружен в игру"],
+                            "recommendation": ["Удалить DLL", "Завершить процесс", "Проверить лаунчер"],
+                            "pid": proc.pid,
+                            "create_time": datetime.datetime.fromtimestamp(proc.info['create_time']).strftime("%Y-%m-%d %H:%M:%S"),
+                            "cpu_percent": f"{proc.cpu_percent(interval=0.1):.1f}%",
+                            "memory_percent": f"{proc.memory_percent():.1f}%",
+                            "size": file_size,
+                            "last_modified": file_modified,
+                            "hash": file_hash,
+                            "type": "dll"
+                        })
+                        threats_found += 1
+                        break
+        
+        except (psutil.NoSuchProcess, psutil.AccessDenied, KeyError):
+            continue
+    
+    progress_bar.update(100, f"Анализ процессов завершен: {threats_found} угроз найдено")
+    return threats_found
+
+def scan_registry_with_progress(progress_bar: ProgressBar, scan_type: str = "full") -> List[Dict]:
+    """Сканирование реестра Windows"""
+    suspicious_keys = []
+    if not winreg:
+        progress_bar.update(100, "Модуль winreg недоступен, сканирование реестра пропущено")
+        return suspicious_keys
+    
+    if scan_type == "quick":
+        registry_hives = [
+            (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run"),
+            (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Run")
+        ]
+    else:  # Full scan
+        registry_hives = [
+            (winreg.HKEY_CURRENT_USER, r"Software"),
+            (winreg.HKEY_LOCAL_MACHINE, r"Software"),
+            (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run"),
+            (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Run"),
+            (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\BattlEye"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\EasyAntiCheat")
+        ]
+    
+    total_hives = len(registry_hives)
+    for hive_idx, (hive_const, root_key_path) in enumerate(registry_hives):
+        percentage = int(((hive_idx + 1) / total_hives) * 100)
+        progress_bar.update(percentage, f"Реестр: {root_key_path}")
+        
+        try:
+            key = winreg.OpenKey(hive_const, root_key_path, 0, winreg.KEY_READ)
+        except OSError:
+            continue
+        
+        i = 0
+        while True:
+            try:
+                subkey_name = winreg.EnumKey(key, i)
+                low = subkey_name.lower()
+               
+                hive_str_map = {
+                    winreg.HKEY_CURRENT_USER: "HKEY_CURRENT_USER",
+                    winreg.HKEY_LOCAL_MACHINE: "HKEY_LOCAL_MACHINE",
+                    winreg.HKEY_USERS: "HKEY_USERS",
+                    winreg.HKEY_CLASSES_ROOT: "HKEY_CLASSES_ROOT",
+                    winreg.HKEY_CURRENT_CONFIG: "HKEY_CURRENT_CONFIG"
+                }
+                hive_str = hive_str_map.get(hive_const, "")
+                threat_full_path = f"{hive_str}\\{root_key_path}\\{subkey_name}"
+                
+                if not is_anticheat(low) and any(kw in low for kw in CHEAT_KEYWORDS + LAUNCHER_KEYWORDS) and not is_ignored_item(threat_full_path, 'registry'):
+                    suspicious_keys.append({
+                        "file": subkey_name,  # Consistent with 'file' for display
+                        "key": threat_full_path,  # Use 'key' for full path for deletion
+                        "path": threat_full_path,  # Consistent with 'path'
+                        "origin": "Registry",
+                        "risk": 6,
+                        "description": f"Подозрительный ключ реестра {subkey_name}",
+                        "reason": ["Содержит подозрительное имя"],
+                        "recommendation": ["Удалить ключ", "Проверить значение"],
+                        "type": "registry"
+                    })
+                i += 1
+            except OSError as e:
+                if e.winerror == 259:  # ERROR_NO_MORE_ITEMS
+                    break
+                else:
+                    break
+            except Exception as e:
+                break
+        winreg.CloseKey(key)
+    
+    progress_bar.update(100, f"Сканирование реестра завершено: {len(suspicious_keys)} угроз найдено")
+    return suspicious_keys
+
+# -------------------- Многопоточное сканирование --------------------
+def scan_for_cheats_multithreaded(selected_games: List[str] = None, scan_type: str = "full") -> Dict:
+    """Основная функция сканирования с многопоточностью"""
+    results: Dict[str, List[Dict]] = {}
+    total_files_scanned = 0
+    threats_found = 0
+    start_time = time.time()
+    
+    # Создаем улучшенный прогресс-бар
+    progress_bar = EnhancedProgressBar(total=100, width=50, title="Многопоточное сканирование")
+    
+    # Этап 1: Проверка обновлений (асинхронно)
+    progress_bar.update(5, "Проверка обновлений программы...")
+    update_info = {}
+    try:
+        update_info = UpdateManager.check_for_updates(VERSION)
+    except:
+        pass
+    
+    # Этап 2: Поиск игровых директорий
+    progress_bar.update(10, "Поиск установленных игр...")
+    if not selected_games:
+        selected_games = detect_installed_games()
+    
+    # Используем многопоточный поиск игровых папок
+    game_paths = scan_all_games_multithreaded()
+    
+    # Этап 3: Подготовка задач для сканирования
+    progress_bar.update(15, "Подготовка к сканированию...")
+    
+    # Собираем все файлы для сканирования
+    file_tasks = []
+    scan_paths = []
+    
+    if scan_type == "quick":
+        # Для быстрого сканирования
+        for game_path in game_paths:
+            if os.path.exists(game_path):
+                scan_paths.append(game_path)
+        
+        # Добавляем системные папки
+        important_paths = [
+            os.path.join(os.environ.get('APPDATA', ''), '..', 'Local'),
+            os.environ.get('PROGRAMDATA', ''),
+            os.path.join(os.environ.get('APPDATA', ''), 'Roaming'),
+            os.path.expanduser("~\\Downloads"),
+            os.path.expanduser("~\\Desktop")
+        ]
+        
+        for path in important_paths:
+            if os.path.exists(path):
+                scan_paths.append(path)
+    else:
+        # Для полного сканирования
+        scan_paths = game_paths
+    
+    # Собираем файлы для сканирования
+    print("📁 Собираю файлы для сканирования...")
+    for base_path in scan_paths:
+        if not os.path.exists(base_path):
+            continue
+        
+        # Определяем игру для этого пути
+        game_for_path = None
+        for game in selected_games:
+            game_lower = game.lower()
+            path_lower = base_path.lower()
+            
+            # Проверяем разные варианты совпадения
+            if (game_lower in path_lower or 
+                any(game_part in path_lower for game_part in game_lower.split()) or
+                any(path_part in game_lower for path_part in os.path.basename(base_path).lower().split())):
+                game_for_path = game
+                break
+        
+        if not game_for_path:
+            game_for_path = "Unknown"
+        
+        # Рекурсивно собираем файлы
+        try:
+            for root, dirs, files in safe_walk(base_path):
+                # Фильтруем директории
+                dirs[:] = [d for d in dirs if not any(ignore in d.lower() for ignore in IGNORE_FOLDERS)]
+                
+                for file in files:
+                    file_path = os.path.join(root, file)
+                    
+                    # Быстрая проверка расширения
+                    if not any(file_path.lower().endswith(ext) for ext in ['.exe', '.dll', '.sys', '.bat', '.cmd', '.vbs', '.js']):
+                        continue
+                    
+                    file_tasks.append(ScanTask(game=game_for_path, file_path=file_path))
+        except Exception as e:
+            print(f"Ошибка при сканировании {base_path}: {e}")
+    
+    print(f"📊 Найдено {len(file_tasks)} файлов для сканирования")
+    
+    # Этап 4: Многопоточное сканирование файлов
+    progress_bar.update(20, "Начинаю многопоточное сканирование...")
+    
+    # Создаем многопоточный сканер
+    scanner = MultiThreadedFileScanner(max_workers=OPTIMAL_THREADS)
+    
+    def progress_callback(percentage: int, message: str):
+        """Callback для обновления прогресса"""
+        # Map file scanning progress to overall progress (20% to 70%)
+        overall_percentage = 20 + (percentage * 0.5)
+        progress_bar.update(overall_percentage, message)
+    
+    scanner.set_progress_callback(progress_callback)
+    
+    # Запускаем сканирование
+    fs_results = scanner.scan_files(file_tasks)
+    
+    for game, items in fs_results.items():
+        results.setdefault(game, []).extend(items)
+    
+    total_files_scanned = scanner.scanned_count
+    threats_found = scanner.threats_found
+    
+    # Этап 5: Анализ процессов (однопоточный, т.к. psutil может не поддерживать многопоточность)
+    progress_bar.update(75, "Анализ запущенных процессов...")
+    threats_found = scan_ram_and_modules_with_progress(
+        selected_games, results, threats_found, progress_bar, scan_type
+    )
+    
+    # Этап 6: Сканирование реестра
+    progress_bar.update(85, "Сканирование реестра Windows...")
+    registry_threats = scan_registry_with_progress(progress_bar, scan_type)
+    
+    if registry_threats:
+        results.setdefault("System", []).extend(registry_threats)
+        threats_found += len(registry_threats)
+    
+    # Этап 7: Формирование отчета
+    progress_bar.update(95, "Формирование отчета...")
+    end_time = time.time()
+    scan_time = end_time - start_time
+    
+    # Завершаем прогресс-бар
+    progress_bar.finish(
+        f"Сканирование завершено за {int(scan_time // 60)}м {int(scan_time % 60)}с | "
+        f"Угроз: {threats_found} | Скорость: {total_files_scanned/scan_time:.1f} файл/сек"
+    )
+    
+    # Показываем информацию об обновлении
+    if update_info.get('available') and scan_type == "full":
+        print(f"\n{'='*60}")
+        print("ДОСТУПНО ОБНОВЛЕНИЕ ПРОГРАММЫ!".center(60))
+        print(f"{'='*60}")
+        print(f"Текущая версия: {VERSION}")
+        
+        available_updates = update_info.get('available_updates', [])
+        if available_updates:
+            print(f"\nДоступные версии:")
+            for i, version_info in enumerate(available_updates[:3]):
+                version = version_info.get('version', '')
+                is_beta = version_info.get('is_beta', False)
+                beta_tag = " (БЕТА)" if is_beta else ""
+                print(f"  {i+1}. Версия {version}{beta_tag}")
+            
+            print(f"\nВсего доступно версий: {len(available_updates)}")
+            print("Для установки обновления перейдите в меню 'Проверить обновления'")
+        
+        print("="*60 + "\n")
+    
+    return {
+        "results": results,
+        "total_files": total_files_scanned,
+        "threats": threats_found,
+        "scan_time": f"{int(scan_time // 60)} мин {int(scan_time % 60)} сек",
+        "scan_time_seconds": scan_time,
+        "scan_speed": f"{total_files_scanned/scan_time:.1f} файл/сек",
+        "games_scanned": len(selected_games),
+        "memory_used": f"{psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024):.0f} MB",
+        "last_scan_time": datetime.datetime.now().strftime("%d/%m/%Y %H:%M"),
+        "last_scan_threats": threats_found,
+        "threads_used": OPTIMAL_THREADS,
+        "update_available": update_info.get('available', False),
+        "update_info": update_info if update_info.get('available') else {}
+    }
+
+# -------------------- Удаление угроз --------------------
+def has_admin_rights():
+    """Проверяет наличие прав администратора"""
+    try:
+        return os.getuid() == 0  # Unix-like
+    except AttributeError:
+        import ctypes
+        return ctypes.windll.shell32.IsUserAnAdmin() != 0  # Windows
+
+def _delete_registry_key_recursive(key_path):
+    """Рекурсивное удаление ключа реестра"""
+    if not winreg:
+        print("Модуль winreg недоступен. Удаление реестра невозможно.")
+        return False
+    
+    # Split the path into hive and subkey
+    parts = key_path.split('\\', 1)
+    if len(parts) < 2:
+        print(f"Ошибка: Неверный формат пути реестра: {key_path}")
+        return False
+    
+    hive_str = parts[0]
+    subkey_full_path = parts[1]
+    hive_map = {
+        "HKEY_CURRENT_USER": winreg.HKEY_CURRENT_USER,
+        "HKEY_LOCAL_MACHINE": winreg.HKEY_LOCAL_MACHINE,
+        "HKEY_USERS": winreg.HKEY_USERS,
+        "HKEY_CLASSES_ROOT": winreg.HKEY_CLASSES_ROOT,
+        "HKEY_CURRENT_CONFIG": winreg.HKEY_CURRENT_CONFIG
+    }
+   
+    hive = hive_map.get(hive_str)
+    if not hive:
+        print(f"Ошибка: Неизвестный куст реестра: {hive_str}")
+        return False
+    
+    try:
+        # Try to delete directly first (if no subkeys)
+        winreg.DeleteKey(hive, subkey_full_path)
+        return True
+    except OSError as e:
+        if e.winerror == 2:  # ERROR_FILE_NOT_FOUND
+            print(f"Ключ реестра не найден: {key_path}")
+            return False
+        if e.winerror == 5:  # ERROR_ACCESS_DENIED
+            print(f"Отказано в доступе для удаления ключа реестра: {key_path}. Запустите программу от имени администратора.")
+            return False
+        
+        # If there are subkeys, DeleteKey will fail with ERROR_KEY_HAS_SUBKEYS
+        # So, enumerate and delete subkeys first
+        try:
+            opened_key = winreg.OpenKey(hive, subkey_full_path, 0, winreg.KEY_ALL_ACCESS)
+            while True:
+                try:
+                    # Enumerate subkeys, try to delete them
+                    sub_key_name = winreg.EnumKey(opened_key, 0)
+                    _delete_registry_key_recursive(f"{hive_str}\\{subkey_full_path}\\{sub_key_name}")
+                except OSError as e_enum:
+                    if e_enum.winerror == 259:  # ERROR_NO_MORE_ITEMS
+                        break  # No more subkeys
+                    else:
+                        raise e_enum  # Re-raise other errors
+            winreg.CloseKey(opened_key)
+            winreg.DeleteKey(hive, subkey_full_path)  # Delete the key itself after its subkeys
+            return True
+        except OSError as e_recursive:
+            if e_recursive.winerror == 2:  # ERROR_FILE_NOT_FOUND
+                print(f"Ключ реестра не найден или уже удален: {key_path}")
+                return False
+            if e_recursive.winerror == 5:  # ERROR_ACCESS_DENIED
+                print(f"Отказано в доступе для рекурсивного удаления ключа реестра: {key_path}. Запустите программу от имени администратора.")
+                return False
+            print(f"Не удалось рекурсивно удалить ключ реестра {key_path}: {e_recursive}")
+            return False
+        except Exception as e:
+            print(f"Неожиданная ошибка при рекурсивном удалении ключа реестра {key_path}: {e}")
+            return False
+
+def delete_threat(threat: Dict) -> bool:
+    """Удаляет угрозу"""
+    print(f"\nПОДТВЕРЖДЕНИЕ УДАЛЕНИЯ: {threat.get('file') or threat.get('key', 'N/A')}")
+    confirm = input("Вы уверены, что хотите удалить эту угрозу? (да/нет): ").strip().lower()
+    
+    if confirm not in ('да', 'y', 'yes'):
+        print("Удаление отменено.")
+        return False
+    
+    threat_type = threat.get('type', 'file')
+    threat_path = threat.get('path') or threat.get('key')
+    
+    if not threat_path:
+        print("Невозможно удалить: Отсутствует путь или ключ угрозы.")
+        return False
+    
+    if threat_type == 'file':
+        if not os.path.exists(threat_path):
+            print(f"Файл не найден: {threat_path}. Возможно, уже удален.")
+            return True  # Consider it successfully "deleted" from our perspective
+       
+        # Offer choice: delete or quarantine
+        while True:
+            action_choice = input("Действие для файла (удалить/карантин/отмена): ").strip().lower()
+            
+            if action_choice == 'удалить':
+                try:
+                    os.remove(threat_path)
+                    print(f"Файл '{os.path.basename(threat_path)}' успешно удален.")
+                    return True
+                except OSError as e:
+                    print(f"Ошибка удаления файла '{threat_path}': {e}. Запустите программу от имени администратора.")
+                    return False
+                except Exception as e:
+                    print(f"Неожиданная ошибка при удалении файла '{threat_path}': {e}")
+                    return False
+            
+            elif action_choice == 'карантин':
+                return quarantine_threat(threat)  # Calls quarantine and returns its success
+            
+            elif action_choice == 'отмена':
+                print("Действие отменено.")
+                return False
+            
+            else:
+                print("Неверный выбор. Пожалуйста, введите 'удалить', 'карантин' или 'отмена'.")
+    
+    elif threat_type == 'registry':
+        return _delete_registry_key_recursive(threat_path)
+    
+    elif threat_type in ('process', 'dll'):
+        pid = threat.get('pid')
+        if pid and psutil:
+            try:
+                proc = psutil.Process(pid)
+                print(f"Подозрительный процесс '{proc.name()}' (PID: {pid}) все еще запущен.")
+                terminate_confirm = input(f"Завершить процесс (PID: {pid})? (да/нет): ").strip().lower()
+                
+                if terminate_confirm in ('да', 'y', 'yes'):
+                    proc.terminate()
+                    proc.wait(timeout=5)  # Wait for process to terminate
+                    print(f"Процесс (PID: {pid}) успешно завершен.")
+                    return True
+                else:
+                    print("Завершение процесса отменено. Рекомендуется перезагрузка системы.")
+                    return False
+            except psutil.NoSuchProcess:
+                print(f"Процесс (PID: {pid}) не найден. Возможно, он уже завершен.")
+                return True
+            except psutil.AccessDenied:
+                print(f"Отказано в доступе для завершения процесса (PID: {pid}). Запустите программу от имени администратора.")
+                return False
+            except Exception as e:
+                print(f"Ошибка при попытке завершить процесс (PID: {pid}): {e}")
+                return False
+        else:
+            print("Невозможно завершить процесс: PID не найден или psutil недоступен. Рекомендуется ручная остановка или перезагрузка.")
+            return False
+    else:
+        print(f"Неизвестный тип угрозы для удаления: {threat_type}")
+        return False
+
+# -------------------- Отчеты и статистика --------------------
+def format_bytes(size):
+    """Форматирует размер в байтах в читаемый формат"""
+    if size is None:
+        return "N/A"
+    
+    units = ['B', 'KB', 'MB', 'GB', 'TB']
+    i = 0
+    while size >= 1024 and i < len(units) - 1:
+        size /= 1024
+        i += 1
+    return f"{size:.2f} {units[i]}"
+
+def get_pc_stats() -> Dict:
+    """Получает статистику системы"""
+    stats = {
+        "os_name": platform.system(),
+        "os_version": platform.version(),
+        "processor": platform.processor(),
+        "architecture": platform.architecture()[0],
+        "cpu_cores": psutil.cpu_count(logical=False),  # Физические ядра
+        "cpu_logical_cores": psutil.cpu_count(logical=True),  # Логические ядра
+        "cpu_percent_avg": psutil.cpu_percent(interval=1),  # За 1 секунду
+        "total_memory": format_bytes(psutil.virtual_memory().total),
+        "available_memory": format_bytes(psutil.virtual_memory().available),
+        "used_memory_percent": psutil.virtual_memory().percent,
+        "boot_time": datetime.datetime.fromtimestamp(psutil.boot_time()).strftime("%Y-%m-%d %H:%M:%S"),
+        "disk_usage": {}
+    }
+    
+    # Сбор информации о дисках
+    for part in psutil.disk_partitions():
+        try:
+            usage = psutil.disk_usage(part.mountpoint)
+            stats["disk_usage"][part.device] = {
+                "total": format_bytes(usage.total),
+                "used": format_bytes(usage.used),
+                "free": format_bytes(usage.free),
+                "percent": usage.percent
+            }
+        except Exception:
+            continue
+    
+    return stats
+
+def prepare_report_data(scan_data: Dict) -> Dict:
+    """Подготавливает данные для отчета"""
+    # Make sure to load the latest states of ignored and quarantined items
+    load_ignored_items()
+    load_quarantined_items()
+    
+    # Convert datetime objects to string for JSON serialization if any are still present
+    def clean_for_json(obj):
+        if isinstance(obj, datetime.datetime):
+            return obj.strftime("%Y-%m-%d %H:%M:%S")
+        if isinstance(obj, dict):
+            return {k: clean_for_json(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [clean_for_json(elem) for elem in obj]
+        return obj
+    
+    report_data = {
+        "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "version": VERSION,
+        "pc_stats": get_pc_stats(),
+        "scan_results": clean_for_json(scan_data),  # Apply cleaning to scan_data
+        "ignored_items": clean_for_json(IGNORED_ITEMS),  # Apply cleaning to ignored_items
+        "quarantined_items": clean_for_json(QUARANTINED_ITEMS)
+    }
+    
+    return report_data
+
+def send_report_to_server(report_data: Dict) -> bool:
+    """Отправляет отчет на сервер"""
+    SERVER_URL = "http://localhost:5000/report"  # ЗАМЕНИТЕ НА РЕАЛЬНЫЙ URL ВАШЕГО СЕРВЕРА!
+    
+    try:
+        print("Отправляю отчет на сервер...")
+        response = requests.post(SERVER_URL, json=report_data, timeout=10)
+        response.raise_for_status()  # Вызывает HTTPError для плохих ответов (4xx или 5xx)
+        print("Отчет успешно отправлен на сервер.")
+        return True
+    except requests.exceptions.Timeout:
+        print("Ошибка: Таймаут при отправке отчета на сервер. Проверьте подключение к сети и доступность сервера.")
+        return False
+    except requests.exceptions.ConnectionError:
+        print("Ошибка: Не удалось подключиться к серверу. Проверьте URL и статус сервера.")
+        return False
+    except requests.exceptions.HTTPError as e:
+        print(f"Ошибка HTTP при отправке отчета: {e.response.status_code} - {e.response.text}")
+        return False
+    except Exception as e:
+        print(f"Неизвестная ошибка при отправке отчета на сервер: {e}")
+        return False
+
+# -------------------- Текстовый интерфейс --------------------
+def text_ui_manage_ignored_items():
+    """Управление игнорируемыми элементами"""
+    global IGNORED_ITEMS
+    load_ignored_items()  # Ensure up-to-date list
+    
+    while True:
+        print("\n" + "="*40)
+        print("УПРАВЛЕНИЕ ИГНОРИРУЕМЫМИ ЭЛЕМЕНТАМИ".center(40))
+        print("="*40)
+        
+        if not IGNORED_ITEMS:
+            print("Список игнорируемых элементов пуст.")
+        else:
+            for i, item in enumerate(IGNORED_ITEMS):
+                print(f"{i+1}. Путь: {item.get('path', 'N/A')}, Тип: {item.get('type', 'N/A')}")
+        
+        print("="*40)
+        print("1) Очистить список игнорируемых элементов")
+        print("2) Удалить выбранный элемент (по номеру)")
+        print("3) Назад")
+        
+        choice = input("> ").strip()
+        
+        if choice == "1":
+            confirm = input("Вы уверены, что хотите очистить весь список игнорируемых элементов? (да/нет): ").strip().lower()
+            if confirm in ('да', 'y', 'yes'):
+                IGNORED_ITEMS.clear()
+                save_ignored_items()
+                print("Список игнорируемых элементов очищен.")
+            else:
+                print("Очистка отменена.")
+        
+        elif choice == "2":
+            if IGNORED_ITEMS:
+                try:
+                    num_to_delete = int(input("Введите номер элемента для удаления: "))
+                    if 1 <= num_to_delete <= len(IGNORED_ITEMS):
+                        removed_item = IGNORED_ITEMS.pop(num_to_delete - 1)
+                        save_ignored_items()
+                        print(f"Элемент '{removed_item.get('path', 'N/A')}' удален из списка игнорируемых.")
+                    else:
+                        print("Неверный номер.")
+                except ValueError:
+                    print("Неверный ввод.")
+            else:
+                print("Список игнорируемых элементов пуст.")
+        
+        elif choice == "3":
+            break
+        
+        else:
+            print("Неверный выбор. Попробуйте снова.")
+        
+        input("\nНажмите Enter для продолжения...")  # Pause after action
+
+def display_scan_results_text_fallback(scan_data: Dict):
+    """Отображение результатов сканирования"""
+    global IGNORED_ITEMS, last_scan
+    
+    print("\n" + "="*30)
+    print("РЕЗУЛЬТАТЫ СКАНИРОВАНИЯ".center(30))
+    print("="*30)
+    print(f"🔍 Проверено файлов: {scan_data['total_files']:,}")
+    print(f"⏱️ Время сканирования: {scan_data['scan_time']}")
+    print(f"🎮 Игр проверено: {scan_data['games_scanned']}")
+    print(f"🛡️ Угроз обнаружено: {scan_data['threats']}")
+    print(f"💾 Использовано ОЗУ: {scan_data['memory_used']}")
+    
+    if 'scan_speed' in scan_data:
+        print(f"⚡ Скорость сканирования: {scan_data['scan_speed']}")
+    
+    print("="*30)
+    
+    if scan_data["threats"] == 0:
+        print("\n🎉 Поздравляем! Система чиста от угроз.")
+        print("\nПРОВЕРЕННЫЕ ИГРЫ:")
+        for game in detect_installed_games():
+            print(f"• {game} 🟢 БЕЗОПАСНО")
+        print("\nУРОВЕНЬ БЕЗОПАСНОСТИ: ВЫСОКИЙ (100%)")
+    else:
+        print("\nОБНАРУЖЕННЫЕ ПРОБЛЕМЫ:")
+        num = 1
+        problem_list_flat = []
+        
+        for game, threats in scan_data["results"].items():
+            if not threats:
+                continue
+            
+            print(f"\n--- {game} ---")
+            
+            for threat in threats:
+                # Ensure 'game' is in threat for consistency
+                threat['game'] = game
+                problem_list_flat.append((num, game, threat))
+                
+                risk_level = "НИЗКИЙ"
+                if threat.get('risk', 0) > 6:
+                    risk_level = "ВЫСОКИЙ"
+                elif threat.get('risk', 0) > 3:
+                    risk_level = "СРЕДНИЙ"
+                
+                item_name = threat.get('file') or threat.get('key', 'N/A')
+                item_path_full = threat.get('path') or threat.get('key', 'N/A')
+                item_type = threat.get('type', 'file')  # Default to file if not specified
+               
+                print(f" {num}. Элемент: {item_name}")
+                print(f" Путь: {item_path_full}")
+                print(f" Описание: {threat.get('description', 'N/A')}")
+                
+                if threat.get('size') is not None:
+                    print(f" Размер: {format_bytes(threat['size'])}")
+                
+                if threat.get('last_modified') is not None:
+                    print(f" Последнее изменение: {threat['last_modified']}")
+                
+                if threat.get('create_time') is not None:
+                    print(f" Время создания: {threat['create_time']}")
+                
+                if threat.get('cpu_percent') is not None:
+                    print(f" Использование CPU: {threat['cpu_percent']}%")
+                
+                if threat.get('memory_percent') is not None:
+                    print(f" Использование RAM: {threat['memory_percent']}%")
+                
+                if threat.get('hash') is not None:
+                    print(f" Хеш (SHA256): {threat['hash'][:16]}...")
+                
+                print(f" Риск: {risk_level} ({threat.get('risk', 0)})")
+                print(f" Причина: {', '.join(threat.get('reason', []))}")
+                print(f" Рекомендация: {', '.join(threat.get('recommendation', []))}")
+                num += 1
+       
+        print("\n" + "="*30)
+        print("РЕКОМЕНДАЦИИ:")
+        print("📌 Обнаружены угрозы.")
+        print("📌 Рекомендуется: Проверить вручную")
+        print("📌 Можно игнорировать, если уверены")
+        print("📌 Используйте \"быстрое_удаление\" для массовой очистки (потребуется подтверждение)")
+        print("==============================")
+        
+        while True:
+            action_choice = input("Действия (ИГНОР/УДАЛИТЬ/КАРАНТИН по номеру, ИГНОР_ВСЕ, БЫСТРОЕ_УДАЛЕНИЕ, КАРАНТИН_ВСЕ, н для нет): ").strip().lower()
+           
+            processed_threats_indices = set()  # To track which threats were acted upon
+            
+            if action_choice == 'игнор_все':
+                for i, (_num, _game, threat) in enumerate(problem_list_flat):
+                    item_path = threat.get('path') or threat.get('key')
+                    item_type = threat.get('type', 'file')
+                    
+                    if item_path and not is_ignored_item(item_path, item_type):
+                        IGNORED_ITEMS.append({'path': item_path, 'type': item_type})
+                        processed_threats_indices.add(i)
+                
+                save_ignored_items()
+                print("Все найденные угрозы добавлены в список игнорирования.")
+                break
+            
+            elif action_choice.startswith('игнор '):
+                try:
+                    selected_nums_str = action_choice.replace('игнор ', '').strip()
+                    selected_nums = [int(n.strip()) for n in selected_nums_str.split(',') if n.strip().isdigit()]
+                    
+                    for s_num in selected_nums:
+                        if 1 <= s_num <= len(problem_list_flat):
+                            _num, _game, threat = problem_list_flat[s_num - 1]
+                            item_path = threat.get('path') or threat.get('key')
+                            item_type = threat.get('type', 'file')
+                            
+                            if item_path and not is_ignored_item(item_path, item_type):
+                                IGNORED_ITEMS.append({'path': item_path, 'type': item_type})
+                                processed_threats_indices.add(s_num - 1)  # Use 0-based index
+                                print(f"Элемент {s_num} добавлен в список игнорируемых.")
+                    
+                    save_ignored_items()
+                except ValueError:
+                    print("Неверный ввод. Игнорирование не выполнено.")
+                break
+            
+            elif action_choice == 'быстрое_удаление':
+                print("\n--- Быстрое удаление всех найденных угроз (требуется подтверждение) ---")
+                for i, (_num, game, threat) in enumerate(problem_list_flat):
+                    print(f"\nОбработка угрозы {_num}: {threat.get('file') or threat.get('key', 'N/A')}")
+                    if delete_threat(threat):  # Call the actual deletion function with confirmation
+                        processed_threats_indices.add(i)
+                break
+            
+            elif action_choice == 'карантин_все':
+                print("\n--- Перемещение всех файловых угроз в карантин (требуется подтверждение) ---")
+                for i, (_num, game, threat) in enumerate(problem_list_flat):
+                    if threat.get('type') == 'file':  # Only quarantine file threats
+                        print(f"\nОбработка угрозы {_num}: {threat.get('file') or threat.get('key', 'N/A')}")
+                        if quarantine_threat(threat):  # Call the quarantine function with confirmation
+                            processed_threats_indices.add(i)
+                    else:
+                        print(f"Угроза типа '{threat.get('type')}' не может быть помещена в карантин: {threat.get('file') or threat.get('key', 'N/A')}")
+                break
+            
+            elif action_choice.startswith('карантин '):
+                try:
+                    selected_nums_str = action_choice.replace('карантин ', '').strip()
+                    selected_nums = [int(n.strip()) for n in selected_nums_str.split(',') if n.strip().isdigit()]
+                    
+                    for s_num in selected_nums:
+                        if 1 <= s_num <= len(problem_list_flat):
+                            i, (_num, game, threat) = s_num - 1, problem_list_flat[s_num - 1]
+                            
+                            if threat.get('type') == 'file':  # Only quarantine file threats
+                                print(f"\nОбработка угрозы {s_num}: {threat.get('file') or threat.get('key', 'N/A')}")
+                                if quarantine_threat(threat):  # Call the quarantine function with confirmation
+                                    processed_threats_indices.add(i)
+                            else:
+                                print(f"Угроза типа '{threat.get('type')}' не может быть помещена в карантин: {threat.get('file') or threat.get('key', 'N/A')}")
+                except ValueError:
+                    print("Неверный ввод. Карантин не выполнен.")
+                break
+            
+            elif action_choice.startswith('удалить '):
+                try:
+                    selected_nums_str = action_choice.replace('удалить ', '').strip()
+                    selected_nums = [int(n.strip()) for n in selected_nums_str.split(',') if n.strip().isdigit()]
+                    
+                    for s_num in selected_nums:
+                        if 1 <= s_num <= len(problem_list_flat):
+                            i, (_num, game, threat) = s_num - 1, problem_list_flat[s_num - 1]
+                            print(f"\nОбработка угрозы {s_num}: {threat.get('file') or threat.get('key', 'N/A')}")
+                            
+                            if delete_threat(threat):  # Call the actual deletion function with confirmation
+                                processed_threats_indices.add(i)
+                except ValueError:
+                    print("Неверный ввод. Удаление не выполнено.")
+                break
+            
+            elif action_choice == 'н':
+                break
+            
+            else:
+                print("Неверный ввод. Никакие действия не выполнены.")
+                input("\nНажмите Enter для продолжения...")
+                continue  # Stay in the loop for valid input
+        
+        # After processing, reconstruct last_scan results without the acted-upon items
+        if processed_threats_indices:
+            new_results = {}
+            new_threats_count = 0
+            
+            for i, (_num, game, threat) in enumerate(problem_list_flat):
+                if i not in processed_threats_indices:
+                    new_results.setdefault(game, []).append(threat)
+                    new_threats_count += 1
+            
+            last_scan['results'] = new_results
+            last_scan['threats'] = new_threats_count
+            print(f"\nОтчет обновлен после ваших действий. Текущее количество угроз: {new_threats_count}")
+       
+            rescan_prompt = input("Рекомендуется выполнить новое сканирование для подтверждения изменений. Выполнить сейчас? (да/нет): ").strip().lower()
+            
+            if rescan_prompt == 'да':
+                print("\nНачинаю пересканирование...")
+                last_scan = scan_for_cheats_multithreaded()  # Use new progress bar function
+                display_scan_results_text_fallback(last_scan)  # Re-display results after rescan
+            else:
+                input("\nНажмите Enter для продолжения...")  # Pause before returning to main menu
+        
+        return  # Exit the function
+
+def text_ui_manage_quarantine():
+    """Управление карантином"""
+    global QUARANTINED_ITEMS
+    load_quarantined_items()  # Ensure up-to-date list
+    
+    while True:
+        print("\n" + "="*40)
+        print("УПРАВЛЕНИЕ КАРАНТИНОМ".center(40))
+        print("="*40)
+        
+        if not QUARANTINED_ITEMS:
+            print("Карантин пуст.")
+        else:
+            for i, item in enumerate(QUARANTINED_ITEMS):
+                print(f"{i+1}. Оригинал: {item.get('original_path', 'N/A')}, Карантин: {os.path.basename(item.get('quarantined_path', 'N/A'))}")
+        
+        print("="*40)
+        print("1) Восстановить выбранный элемент (по номеру)")
+        print("2) Удалить выбранный элемент навсегда (по номеру)")
+        print("3) Очистить весь карантин")
+        print("4) Назад")
+        
+        choice = input("> ").strip()
+        
+        if choice == "1":
+            if QUARANTINED_ITEMS:
+                try:
+                    num_to_restore = int(input("Введите номер элемента для восстановления: "))
+                    if 1 <= num_to_restore <= len(QUARANTINED_ITEMS):
+                        if restore_quarantined_item(num_to_restore - 1):
+                            print("Файл успешно восстановлен.")
+                        else:
+                            print("Не удалось восстановить файл.")
+                    else:
+                        print("Неверный номер.")
+                except ValueError:
+                    print("Неверный ввод.")
+            else:
+                print("Карантин пуст, нечего восстанавливать.")
+        
+        elif choice == "2":
+            if QUARANTINED_ITEMS:
+                try:
+                    num_to_delete = int(input("Введите номер элемента для удаления навсегда: "))
+                    if 1 <= num_to_delete <= len(QUARANTINED_ITEMS):
+                        if delete_quarantined_item_permanently(num_to_delete - 1):
+                            print("Файл успешно удален навсегда.")
+                        else:
+                            print("Не удалось удалить файл навсегда.")
+                    else:
+                        print("Неверный номер.")
+                except ValueError:
+                    print("Неверный ввод.")
+            else:
+                print("Карантин пуст, нечего удалять.")
+        
+        elif choice == "3":
+            if QUARANTINED_ITEMS:
+                confirm = input("Вы уверены, что хотите очистить весь карантин? Все файлы будут удалены навсегда. (да/нет): ").strip().lower()
+                
+                if confirm in ('да', 'y', 'yes'):
+                    all_deleted = True
+                    # Create a copy to iterate while modifying the original list via delete_quarantined_item_permanently
+                    items_to_process = list(QUARANTINED_ITEMS)
+                    
+                    for i in range(len(items_to_process)):
+                        # Always try to delete the first item, as pop shifts indices
+                        if not delete_quarantined_item_permanently(0):
+                            all_deleted = False
+                            break
+                    
+                    if all_deleted:
+                        print("Карантин успешно очищен.")
+                    else:
+                        print("Некоторые файлы не удалось удалить из карантина.")
+                else:
+                    print("Очистка отменена.")
+            else:
+                print("Карантин уже пуст.")
+        
+        elif choice == "4":
+            break
+        
+        else:
+            print("Неверный выбор. Попробуйте снова.")
+        
+        input("\nНажмите Enter для продолжения...")  # Pause after action
+
+def text_ui_manage_threats_from_main_menu():
+    """Управление найденными угрозами из главного меню"""
+    global last_scan
+    
+    print("\n" + "="*40)
+    print("УПРАВЛЕНИЕ НАЙДЕННЫМИ УГРОЗАМИ".center(40))
+    print("="*40)
+    
+    if last_scan and last_scan.get('threats', 0) > 0:
+        display_scan_results_text_fallback(last_scan)
+    else:
+        print("Нет данных о последнем сканировании или угроз не найдено.")
+        print("Пожалуйста, выполните сканирование сначала (опция 1).")
+        input("\nНажмите Enter для продолжения...")
+
+# -------------------- Улучшенный интерфейс обновлений --------------------
+def show_update_menu():
+    """Показывает меню выбора обновлений"""
+    print("\n" + "="*60)
+    print("ОБНОВЛЕНИЕ ПРОГРАММЫ".center(60))
+    print("="*60)
+    
+    # Проверяем обновления
+    update_info = UpdateManager.check_for_updates(VERSION)
+    
+    if not update_info.get('available'):
+        print("\n🎉 У вас установлена последняя версия программы!")
+        print(f"Текущая версия: {VERSION}")
+        print("\nРекомендуется регулярно проверять обновления.")
+        input("\nНажмите Enter для возврата в меню...")
+        return
+    
+    available_updates = update_info.get('available_updates', [])
+    
+    print(f"\nТекущая версия: {VERSION}")
+    print(f"Доступно обновлений: {len(available_updates)}")
+    print("\n" + "-"*60)
+    
+    # Показываем список доступных версий
+    for i, version_info in enumerate(available_updates):
+        version = version_info.get('version', 'Unknown')
+        description = version_info.get('description', '')
+        release_date = version_info.get('release_date', '')
+        is_beta = version_info.get('is_beta', False)
+        
+        beta_tag = " 🔥 БЕТА" if is_beta else " ✅ СТАБИЛЬНАЯ"
+        
+        print(f"\n{i+1}. Версия {version}{beta_tag}")
+        print(f"   📅 Дата выпуска: {release_date}")
+        print(f"   📝 Описание: {description}")
+        
+        changelog = version_info.get('changelog', [])
+        if changelog and len(changelog) > 0:
+            print(f"   📋 Изменения:")
+            for j, change in enumerate(changelog[:3]):  # Показываем первые 3 изменения
+                print(f"      • {change}")
+            if len(changelog) > 3:
+                print(f"      ... и еще {len(changelog) - 3} изменений")
+    
+    print("\n" + "-"*60)
+    print("Выберите действие:")
+    print("1-{}) Установить выбранную версию".format(len(available_updates)))
+    print("s) Показать все изменения")
+    print("b) Создать бэкап текущей версии")
+    print("r) Восстановить из бэкапа")
+    print("x) Вернуться в меню")
+    
+    choice = input("\nВыберите действие: ").strip().lower()
+    
+    if choice == 's':
+        # Показать все изменения
+        print("\n" + "="*60)
+        print("ПОЛНЫЙ СПИСОК ИЗМЕНЕНИЙ".center(60))
+        print("="*60)
+        
+        for i, version_info in enumerate(available_updates):
+            version = version_info.get('version', 'Unknown')
+            changelog = version_info.get('changelog', [])
+            
+            print(f"\nВерсия {version}:")
+            for j, change in enumerate(changelog):
+                print(f"  {j+1}. {change}")
+        
+        input("\nНажмите Enter для возврата...")
+        show_update_menu()
+        return
+    
+    elif choice == 'b':
+        # Создать бэкап
+        create_backup()
+        show_update_menu()
+        return
+    
+    elif choice == 'r':
+        # Восстановить из бэкапа
+        restore_backup()
+        show_update_menu()
+        return
+    
+    elif choice == 'x':
+        return
+    
+    else:
+        # Пробуем установить выбранную версию
+        try:
+            version_index = int(choice) - 1
+            if 0 <= version_index < len(available_updates):
+                version_info = available_updates[version_index]
+                install_update(version_info)
+            else:
+                print("❌ Неверный номер версии!")
+                input("Нажмите Enter для продолжения...")
+                show_update_menu()
+        except ValueError:
+            print("❌ Неверный выбор!")
+            input("Нажмите Enter для продолжения...")
+            show_update_menu()
+
+def install_update(version_info: Dict):
+    """Устанавливает выбранное обновление"""
+    version = version_info.get('version', 'Unknown')
+    
+    print(f"\n{'='*60}")
+    print(f"УСТАНОВКА ВЕРСИИ {version}".center(60))
+    print("="*60)
+    
+    print(f"\nВы собираетесь установить версию {version}")
+    
+    if version_info.get('is_beta'):
+        print("⚠️ ВНИМАНИЕ: Это бета-версия!")
+        print("   Бета-версии могут содержать ошибки и нестабильны.")
+    
+    print("\nИзменения в этой версии:")
+    changelog = version_info.get('changelog', [])
+    for i, change in enumerate(changelog):
+        print(f"  {i+1}. {change}")
+    
+    print("\n" + "-"*60)
+    confirm = input("\nПродолжить установку? (да/нет): ").strip().lower()
+    
+    if confirm not in ('да', 'y', 'yes'):
+        print("❌ Установка отменена.")
+        input("Нажмите Enter для продолжения...")
+        return
+    
+    print(f"\nНачинаю установку версии {version}...")
+    
+    # Скачиваем обновление
+    zip_path = UpdateManager.download_version(version_info)
+    
+    if not zip_path:
+        print("❌ Ошибка при скачивании обновления!")
+        input("Нажмите Enter для продолжения...")
+        return
+    
+    # Устанавливаем обновление
+    if UpdateManager.apply_update(zip_path, version_info):
+        print(f"\n✅ Версия {version} успешно установлена!")
+        print("\nДля применения изменений необходимо перезапустить программу.")
+        
+        # Предлагаем перезапуск
+        restart = input("\nПерезапустить программу сейчас? (да/нет): ").strip().lower()
+        if restart in ('да', 'y', 'yes'):
+            print("Перезапуск...")
+            os.execv(sys.executable, ['python'] + sys.argv)
+        else:
+            print("Пожалуйста, перезапустите программу вручную.")
+            input("Нажмите Enter для выхода...")
+            sys.exit(0)
+    else:
+        print("❌ Ошибка при установке обновления!")
+        input("Нажмите Enter для продолжения...")
+
+def create_backup():
+    """Создает бэкап текущей версии"""
+    print("\n" + "="*60)
+    print("СОЗДАНИЕ БЭКАПА".center(60))
+    print("="*60)
+    
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    backup_version = VERSION.replace('.', '_').replace(' ', '_')
+    backup_dir = os.path.join(
+        current_dir, 
+        f"backup_manual_{backup_version}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    )
+    
+    try:
+        os.makedirs(backup_dir, exist_ok=True)
+        
+        print(f"\nСоздаю бэкап в: {backup_dir}")
+        
+        # Копируем основные файлы
+        backup_files = []
+        for item in os.listdir(current_dir):
+            # Игнорируем некоторые папки и файлы
+            if item in ['Quarantine', '__pycache__', '.git', 'backup_']:
+                continue
+            
+            src = os.path.join(current_dir, item)
+            dst = os.path.join(backup_dir, item)
+            
+            if os.path.isfile(src) and item.endswith(('.py', '.json', '.txt', '.md')):
+                shutil.copy2(src, dst)
+                backup_files.append(item)
+                print(f"  📄 {item}")
+            elif os.path.isdir(src) and item not in ['Quarantine']:
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+                backup_files.append(f"{item}/")
+                print(f"  📁 {item}/")
+        
+        # Сохраняем информацию о бэкапе
+        backup_info = {
+            'backup_date': datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            'version': VERSION,
+            'backup_files': backup_files,
+            'backup_type': 'manual'
+        }
+        
+        with open(os.path.join(backup_dir, 'backup_info.json'), 'w', encoding='utf-8') as f:
+            json.dump(backup_info, f, ensure_ascii=False, indent=2)
+        
+        print(f"\n✅ Бэкап успешно создан!")
+        print(f"   Файлов сохранено: {len(backup_files)}")
+        print(f"   Путь: {backup_dir}")
+        
+    except Exception as e:
+        print(f"\n❌ Ошибка при создании бэкапа: {e}")
+    
+    input("\nНажмите Enter для продолжения...")
+
+def restore_backup():
+    """Восстанавливает программу из бэкапа"""
+    print("\n" + "="*60)
+    print("ВОССТАНОВЛЕНИЕ ИЗ БЭКАПА".center(60))
+    print("="*60)
+    
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    
+    # Ищем папки с бэкапами
+    backup_dirs = []
+    for item in os.listdir(current_dir):
+        if item.startswith('backup_') and os.path.isdir(os.path.join(current_dir, item)):
+            backup_dirs.append(item)
+    
+    if not backup_dirs:
+        print("\n❌ Бэкапы не найдены!")
+        input("Нажмите Enter для продолжения...")
+        return
+    
+    print(f"\nНайдено бэкапов: {len(backup_dirs)}")
+    print("\nСписок доступных бэкапов:")
+    
+    for i, backup_dir in enumerate(sorted(backup_dirs, reverse=True)):
+        backup_path = os.path.join(current_dir, backup_dir)
+        info_file = os.path.join(backup_path, 'backup_info.json')
+        
+        backup_date = "Неизвестно"
+        backup_version = "Неизвестно"
+        
+        if os.path.exists(info_file):
+            try:
+                with open(info_file, 'r', encoding='utf-8') as f:
+                    info = json.load(f)
+                    backup_date = info.get('backup_date', backup_date)
+                    backup_version = info.get('version', info.get('original_version', backup_version))
+            except:
+                pass
+        
+        print(f"\n{i+1}. {backup_dir}")
+        print(f"   Версия: {backup_version}")
+        print(f"   Дата: {backup_date}")
+    
+    print("\n" + "-"*60)
+    
+    try:
+        choice = int(input("\nВыберите бэкап для восстановления (номер): "))
+        
+        if 1 <= choice <= len(backup_dirs):
+            backup_dir = sorted(backup_dirs, reverse=True)[choice - 1]
+            backup_path = os.path.join(current_dir, backup_dir)
+            
+            print(f"\nВыбран бэкап: {backup_dir}")
+            
+            # Подтверждение
+            confirm = input("\nВы уверены, что хотите восстановить из этого бэкапа? (да/нет): ").strip().lower()
+            
+            if confirm not in ('да', 'y', 'yes'):
+                print("❌ Восстановление отменено.")
+                input("Нажмите Enter для продолжения...")
+                return
+            
+            print(f"\nНачинаю восстановление из {backup_dir}...")
+            
+            # Читаем информацию о бэкапе
+            info_file = os.path.join(backup_path, 'backup_info.json')
+            backup_files = []
+            
+            if os.path.exists(info_file):
+                try:
+                    with open(info_file, 'r', encoding='utf-8') as f:
+                        info = json.load(f)
+                        backup_files = info.get('backup_files', [])
+                except:
+                    pass
+            
+            # Восстанавливаем файлы
+            restored_count = 0
+            for item in os.listdir(backup_path):
+                if item == 'backup_info.json':
+                    continue
+                
+                src = os.path.join(backup_path, item)
+                dst = os.path.join(current_dir, item)
+                
+                try:
+                    if os.path.isfile(src):
+                        shutil.copy2(src, dst)
+                        restored_count += 1
+                        print(f"  📄 {item}")
+                    elif os.path.isdir(src):
+                        shutil.copytree(src, dst, dirs_exist_ok=True)
+                        restored_count += 1
+                        print(f"  📁 {item}/")
+                except Exception as e:
+                    print(f"  ❌ Ошибка при восстановлении {item}: {e}")
+            
+            print(f"\n✅ Восстановление завершено!")
+            print(f"   Восстановлено файлов: {restored_count}")
+            print("\nДля применения изменений рекомендуется перезапустить программу.")
+            
+        else:
+            print("❌ Неверный номер бэкапа!")
+    except ValueError:
+        print("❌ Неверный выбор!")
+    
+    input("\nНажмиte Enter для продолжения...")
+
+def show_performance_stats():
+    """Показывает статистику производительности"""
+    print("\n" + "="*60)
+    print("СТАТИСТИКА ПРОИЗВОДИТЕЛЬНОСТИ".center(60))
+    print("="*60)
+    
+    print(f"\n📊 Системная информация:")
+    print(f"   Процессор: {platform.processor()}")
+    print(f"   Ядер (физических/логических): {psutil.cpu_count(logical=False)}/{psutil.cpu_count(logical=True)}")
+    print(f"   Оперативная память: {psutil.virtual_memory().total / (1024**3):.1f} GB")
+    print(f"   Система: {platform.system()} {platform.version()}")
+    
+    print(f"\n⚡ Производительность программы:")
+    print(f"   Оптимальное количество потоков: {OPTIMAL_THREADS}")
+    
+    if last_scan and last_scan.get('scan_time_seconds'):
+        print(f"   Последнее сканирование: {last_scan.get('scan_time')}")
+        print(f"   Скорость сканирования: {last_scan.get('scan_speed', 'N/A')}")
+        print(f"   Обработано файлов: {last_scan.get('total_files', 0):,}")
+    
+    print(f"\n📈 Использование ресурсов:")
+    process = psutil.Process(os.getpid())
+    print(f"   Память программы: {process.memory_info().rss / (1024**2):.1f} MB")
+    print(f"   CPU программы: {process.cpu_percent():.1f}%")
+    print(f"   Загрузка системы CPU: {psutil.cpu_percent(interval=1)}%")
+    print(f"   Загрузка системы RAM: {psutil.virtual_memory().percent}%")
+    
+    print("\n" + "-"*60)
+    print("💡 Советы по производительности:")
+    print(f"• Полное сканирование может занять 5-15 минут")
+    print(f"• Используется до {OPTIMAL_THREADS} потоков для максимальной скорости")
+    print("• Быстрое сканирование проверяет только ключевые папки")
+    print("• Закройте другие программы для увеличения скорости")
+    
+    input("\nНажмите Enter для возврата в меню...")
+
+# -------------------- Главный текстовый интерфейс --------------------
+def text_ui_fallback():
+    """Главный текстовый интерфейс программы"""
+    global last_scan, USER_CONSENT_TO_SEND_DATA
+    
+    # Initialize last_scan if it's empty
+    if not last_scan or "results" not in last_scan:
+        last_scan = {"threats": 0, "total_files": 0, "scan_time": "—", 
+                    "games_scanned": 0, "memory_used": "—", "results": {}, 
+                    "last_scan_time": "Н/Д", "last_scan_threats": 0}
+    
+    # Спросим согласие на отправку данных при первом запуске
+    if not USER_CONSENT_TO_SEND_DATA:
+        print("\n" + "="*60)
+        print("СОГЛАСИЕ НА ОТПРАВКУ ДАННЫХ".center(60))
+        print("="*60)
+        print("Для улучшения базы данных анти-чита программа может отправлять")
+        print("анонимные отчеты о сканировании на сервер.")
+        print("\nОтправляемые данные:")
+        print("• Результаты сканирования (найденные угрозы)")
+        print("• Хеши подозрительных файлов")
+        print("• Информация об установленных играх")
+        print("• Анонимная статистика использования")
+        print("\nНИКАКИЕ личные данные (имена, пароли, документы) НЕ отправляются!")
+        consent = input("\nРазрешить отправку отчетов на сервер? (да/нет): ").strip().lower()
+        
+        if consent in ('да', 'y', 'yes'):
+            USER_CONSENT_TO_SEND_DATA = True
+            print("\n✓ Согласие на отправку данных принято.")
+        else:
+            print("\n✗ Отправка данных отключена.")
+        
+        input("Нажмите Enter для продолжения...")
+    
+    while True:
+        print(f"\n{'='*60}")
+        print(f"IOI CHEAT HUNTER v{VERSION}".center(60))
+        print(f"Многопоточная версия (до {OPTIMAL_THREADS} потоков)".center(60))
+        print("="*60)
+        print("1) 🚀 Сканировать сейчас (Полное, многопоточное)")
+        print("2) ⚡ Быстрое сканирование (многопоточное)")
+        print("3) 📊 Показать последний отчёт")
+        print("4) 📁 Экспорт отчёта")
+        print("5) ⚙️ Управление игнорируемыми элементами")
+        print("6) 🗑️ Управление найденными угрозами")
+        print("7) 🗂️ Управление карантином")
+        print("8) 🌐 Отправить отчет на сервер")
+        print("9) 🔄 Проверить и установить обновления")  # Обновленная опция
+        print("10) 💾 Создать бэкап текущей версии")
+        print("11) 📈 Статистика производительности")
+        print("12) 🚪 Выход")
+        print("="*60)
+        
+        choice = input("> ").strip()
+        
+        if choice == "1":
+            print("\n🚀 Запускаю ПОЛНОЕ многопоточное сканирование...")
+            print(f"Используется до {OPTIMAL_THREADS} потоков")
+            print("Это может занять несколько минут, пожалуйста, подождите...")
+            
+            last_scan = scan_for_cheats_multithreaded(scan_type="full")
+            
+            if USER_CONSENT_TO_SEND_DATA:
+                send_confirm = input("\nОтправить отчет о сканировании на сервер (да/нет)? ").strip().lower()
+                if send_confirm in ('да', 'y', 'yes'):
+                    report = prepare_report_data(last_scan)
+                    send_report_to_server(report)
+            
+            display_scan_results_text_fallback(last_scan)
+            
+        elif choice == "2":
+            print("\n⚡ Запускаю БЫСТРОЕ многопоточное сканирование...")
+            print(f"Используется до {OPTIMAL_THREADS} потоков")
+            
+            last_scan = scan_for_cheats_multithreaded(scan_type="quick")
+            
+            if USER_CONSENT_TO_SEND_DATA:
+                send_confirm = input("\nОтправить отчет о сканировании на сервер (да/нет)? ").strip().lower()
+                if send_confirm in ('да', 'y', 'yes'):
+                    report = prepare_report_data(last_scan)
+                    send_report_to_server(report)
+            
+            display_scan_results_text_fallback(last_scan)
+            
+        elif choice == "3":
+            if last_scan.get('threats') is not None:
+                display_scan_results_text_fallback(last_scan)
+            else:
+                print("Нет данных о последнем сканировании. Выполните сканирование сначала.")
+                input("Нажмите Enter для продолжения...")
+                
+        elif choice == "4":
+            if last_scan.get("results"):
+                report_path = os.path.join(os.getcwd(), f"ioi_scan_report_{int(time.time())}.json")
+                try:
+                    with open(report_path, "w", encoding="utf-8") as f:
+                        json.dump(last_scan, f, ensure_ascii=False, indent=2)
+                    print(f"✅ Отчёт сохранён: {report_path}")
+                except Exception as e:
+                    print(f"❌ Ошибка экспорта отчёта: {e}")
+            else:
+                print("Нет данных для экспорта. Выполните сканирование сначала.")
+            input("Нажмите Enter для продолжения...")
+            
+        elif choice == "5":
+            text_ui_manage_ignored_items()
+            
+        elif choice == "6":
+            text_ui_manage_threats_from_main_menu()
+            
+        elif choice == "7":
+            text_ui_manage_quarantine()
+            
+        elif choice == "8":
+            if not USER_CONSENT_TO_SEND_DATA:
+                consent = input("Включить отправку отчетов на сервер? (да/нет): ").strip().lower()
+                if consent in ('да', 'y', 'yes'):
+                    USER_CONSENT_TO_SEND_DATA = True
+                    print("✅ Отправка данных включена.")
+                else:
+                    print("❌ Отправка данных остается отключенной.")
+                    input("Нажмите Enter для продолжения...")
+                    continue
+            
+            if last_scan.get("results"):
+                send_confirm = input("Отправить отчет о сканировании на сервер (да/нет)? ").strip().lower()
+                if send_confirm in ('да', 'y', 'yes'):
+                    report = prepare_report_data(last_scan)
+                    send_report_to_server(report)
+                else:
+                    print("❌ Отправка отчета отменена.")
+            else:
+                print("❌ Нет данных для отправки. Выполните сканирование сначала.")
+            input("Нажмите Enter для продолжения...")
+            
+        elif choice == "9":
+            show_update_menu()
+            
+        elif choice == "10":
+            create_backup()
+            
+        elif choice == "11":
+            show_performance_stats()
+            
+        elif choice == "12":
+            print("👋 Выход...")
+            break
+            
+        else:
+            print("❌ Неверный выбор. Пожалуйста, попробуйте еще раз.")
+            input("Нажмите Enter для продолжения...")
+
+# -------------------- Точка входа --------------------
+def main():
+    """Главная функция программы"""
+    global last_scan
+    
+    print(f"\n{'='*60}")
+    print(f"IOI CHEAT HUNTER v{VERSION}".center(60))
+    print("МНОГОПОТОЧНАЯ ВЕРСИЯ".center(60))
+    print("="*60)
+    print("📊 Оптимальное количество потоков:", OPTIMAL_THREADS)
+    print("💾 Память для сканирования: рекомендуется 4+ GB RAM")
+    print("⚡ Ускорение сканирования: до 5x быстрее")
+    print("="*60)
+    
+    # Проверяем, есть ли поддержка curses
+    if curses:
+        try:
+            import curses
+            curses.wrapper(lambda stdscr: curses_main_menu_handler_wrapper(stdscr))
+        except ImportError:
+            text_ui_fallback()
+    else:
+        text_ui_fallback()
+
+# Обертка для curses интерфейса (для совместимости)
+def curses_main_menu_handler_wrapper(stdscr):
+    """Обертка для curses интерфейса"""
+    # В данном случае просто используем текстовый интерфейс
+    text_ui_fallback()
+
+# Запуск программы
+if __name__ == "__main__":
+    main()
